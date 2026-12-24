@@ -169,15 +169,15 @@ struct LogPeriodPresentation: Equatable, Sendable {
     ) {
         summary = LogPeriodSummary(records: records)
         if let interval {
+            // Bucket each record once. Calendar days can be 23 or 25 hours,
+            // and after a skipped midnight the chart tick may be at 01:00.
+            var gramsByDay: [Date: Int] = [:]
+            for record in records {
+                let start = calendar.startOfDay(for: record.endAt)
+                gramsByDay[start] = NonnegativeIntPolicy.adding(gramsByDay[start, default: 0], record.grams)
+            }
             dailyMass = LogPeriodPolicy.days(in: interval, calendar: calendar).map { day in
-                LogDailyMass(
-                    date: day,
-                    grams: NonnegativeIntPolicy.sum(
-                        records
-                            .filter { calendar.isDate($0.endAt, inSameDayAs: day) }
-                            .map(\.grams)
-                    )
-                )
+                LogDailyMass(date: day, grams: gramsByDay[calendar.startOfDay(for: day), default: 0])
             }
         } else {
             dailyMass = []
