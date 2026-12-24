@@ -8,6 +8,25 @@ import XCTest
 /// reads produced, and that 記録 no longer runs those reads itself.
 @MainActor
 final class LogHistoryReadsTests: XCTestCase {
+    func testDailyMassMatchesCalendarReferenceAcrossClockChanges() throws {
+        for (zone, year, month) in [("America/New_York", 2026, 3), ("America/New_York", 2026, 11),
+                                    ("America/Sao_Paulo", 2018, 11)] {
+            var calendar = Calendar(identifier: .gregorian)
+            calendar.timeZone = try XCTUnwrap(TimeZone(identifier: zone))
+            let start = try XCTUnwrap(calendar.date(from: DateComponents(year: year, month: month, day: 1)))
+            let interval = try XCTUnwrap(calendar.dateInterval(of: .month, for: start))
+            let sessions = stride(from: -1, through: 32 * 24, by: 3).map { hour in
+                let end = start.addingTimeInterval(Double(hour) * 3600)
+                return StudySession(subject: nil, startAt: end.addingTimeInterval(-1500), endAt: end,
+                                    seconds: 1500, source: .timer, deviceDayKey: "test")
+            }
+            let result = LogPeriodPresentation(records: sessions.map(LogSessionRecord.init),
+                                               interval: interval, calendar: calendar)
+            XCTAssertEqual(result.dailyMass.map { [$0.date.timeIntervalSinceReferenceDate, Double($0.grams)] },
+                           Self.referenceDailyMass(sessions, interval: interval, calendar: calendar))
+        }
+    }
+
     func testLegacyLiveThemeRelationSuppliesMissingIDSnapshot() throws {
         let theme = Subject(name: "英語", colorHex: Constants.Color.english, sortOrder: 0)
         let end = date(2026, 9, 24, 15)
