@@ -791,7 +791,7 @@ struct AccumulationOverviewView: View {
         guard let interval = WeeklyProgressPolicy.week(calendar: calendar) else {
             return []
         }
-        return uniqueRecords.filter { interval.contains($0.date) }
+        return uniqueRecords.filter { WeeklyProgressPolicy.includes($0.date, in: interval) }
     }
 
     private var currentWeekTimerCompletionCount: Int {

@@ -123,6 +123,11 @@ enum WeeklyProgressPolicy {
         calendar.dateInterval(of: .weekOfYear, for: date)
     }
 
+    // The first instant of the following week belongs to that week only.
+    static func includes(_ date: Date, in week: DateInterval) -> Bool {
+        date >= week.start && date < week.end
+    }
+
     static func completionCount(
         dates: [Date],
         at referenceDate: Date = .now,
@@ -132,7 +137,7 @@ enum WeeklyProgressPolicy {
             return 0
         }
         return dates.reduce(into: 0) { count, date in
-            if interval.contains(date) { count += 1 }
+            if includes(date, in: interval) { count += 1 }
         }
     }
 

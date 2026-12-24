@@ -22,6 +22,7 @@ enum BoundedHistoryPolicy {
     /// replica set in one slice. Read paths use the same ceiling and fail
     /// closed instead of selecting a winner from an arbitrary prefix.
     static let maximumPhysicalRowsPerLogicalSession = 256
+    private static let maximumRowsPerBatch = 8_192
     static let finiteIntervalSessionRowLimit = 100_000
     static let weeklySessionRowLimit = 16_384
 
@@ -192,7 +193,14 @@ enum BoundedHistoryPolicy {
 
         while scanned < scanLimit {
             try Task.checkCancellation()
-            let fetchLimit = min(pageSize, scanLimit - scanned)
+            // Extent reads need only one exact edge. Start with that row
+            // plus the partial-page sentinel. If a conflicting copy or
+            // unsupported row leaves the edge unproved, continue with
+            // the original page before advancing. Otherwise a two-row
+            // probe could pull row 257 into the first 256-row decision.
+            let initialEdge = cursor == nil && limit == 1
+            let remainingInPage = pageSize - (scanned % pageSize)
+            let fetchLimit = min(initialEdge ? 2 : remainingInPage, scanLimit - scanned)
             let descriptor: FetchDescriptor<StudySession>
             if let cursor {
                 descriptor = sessionDescriptor(
@@ -255,10 +263,16 @@ enum BoundedHistoryPolicy {
             let hasUnresolvedLogicalGroup = !unsupportedOnlyCandidateIDs.isEmpty
                 || !oversizedLogicalGroupIDs.isEmpty
 
-            let resolved = resolvedByID.values
-                .filter { isInsideRequestedWindow($0, start: start, end: end) }
-                .sorted { isPresentedBefore($0, $1, order: order) }
-            if reachedRawEnd {
+            // Sorting is only useful when a boundary can be proved or this
+            // is the final page. The in-window count cannot exceed this
+            // unfiltered count, even if some winners moved out of range.
+            if !reachedRawEnd, let edge = physicalPage.last,
+               hasUnresolvedLogicalGroup || resolvedByID.count < limit {
+                cursor = SessionPhysicalCursor(edge)
+                continue
+            }
+            let resolved = presentedSessions(resolvedByID.values, start: start, end: end, order: order)
+            guard !reachedRawEnd, let edge = physicalPage.last else {
                 return ResolvedSessionPage(
                     sessions: Array(resolved.prefix(limit)),
                     isPartial: hasUnresolvedLogicalGroup || resolved.count > limit,
@@ -266,16 +280,10 @@ enum BoundedHistoryPolicy {
                     boundaryIsProven: !hasUnresolvedLogicalGroup
                 )
             }
-            guard let edge = physicalPage.last else {
-                return ResolvedSessionPage(
-                    sessions: Array(resolved.prefix(limit)),
-                    isPartial: hasUnresolvedLogicalGroup || resolved.count > limit,
-                    scannedPhysicalRowCount: scanned,
-                    boundaryIsProven: !hasUnresolvedLogicalGroup
-                )
-            }
-            if !hasUnresolvedLogicalGroup,
-               resolved.count >= limit,
+            // Two rows may be copies of a single logical record. In that
+            // case keep reading to avoid reporting a spurious partial page.
+            if resolved.count >= limit,
+               !initialEdge || resolved.count > limit || scanned == scanLimit,
                rawEdgeHasPassed(
                     edge,
                     canonicalBoundary: resolved[limit - 1],
@@ -308,9 +316,7 @@ enum BoundedHistoryPolicy {
             if sentinel.isEmpty {
                 unsupportedOnlyCandidateIDs.removeAll()
                 let hasUnresolvedLogicalGroup = !oversizedLogicalGroupIDs.isEmpty
-                let resolved = resolvedByID.values
-                    .filter { isInsideRequestedWindow($0, start: start, end: end) }
-                    .sorted { isPresentedBefore($0, $1, order: order) }
+                let resolved = presentedSessions(resolvedByID.values, start: start, end: end, order: order)
                 return ResolvedSessionPage(
                     sessions: Array(resolved.prefix(limit)),
                     isPartial: hasUnresolvedLogicalGroup || resolved.count > limit,
@@ -320,9 +326,7 @@ enum BoundedHistoryPolicy {
             }
         }
         if mode == .lowerBound {
-            let resolved = resolvedByID.values
-                .filter { isInsideRequestedWindow($0, start: start, end: end) }
-                .sorted { isPresentedBefore($0, $1, order: order) }
+            let resolved = presentedSessions(resolvedByID.values, start: start, end: end, order: order)
             return ResolvedSessionPage(
                 sessions: Array(resolved.prefix(limit)),
                 isPartial: true,
@@ -371,15 +375,12 @@ enum BoundedHistoryPolicy {
                 candidateIDs.insert(session.id)
             }
         }
-        return try resolvedSessions(
+        let resolved = try resolvedSessions(
             candidateIDs: candidateIDs,
             epochID: epochID,
             context: context
         )
-        .filter {
-            $0.endAt >= interval.start && $0.endAt < interval.end
-        }
-        .sorted { isPresentedBefore($0, $1, order: .forward) }
+        return presentedSessions(resolved, start: interval.start, end: interval.end, order: .forward)
     }
 
     static func maximumSessionCandidateRows(forLogicalLimit rawLimit: Int) -> Int {
@@ -595,13 +596,11 @@ enum BoundedHistoryPolicy {
         epochID: UUID?,
         context: ModelContext
     ) throws -> SessionBatchResolution {
-        let orderedIDs = candidateIDs.sorted {
-            $0.uuidString < $1.uuidString
-        }
+        let orderedIDs = candidateIDs.sorted()
         var result = SessionBatchResolution()
-        // Keep the ordinary-case materialization ceiling at 8,193 rows even
-        // when a caller supplies the full 256-ID history page.
-        let maximumIDsPerBatch = 32
+        // Ordinary stores have one or two rows per ID. Probe up to one
+        // page of IDs at a time without raising the physical row ceiling.
+        let maximumIDsPerBatch = 256
         for offset in stride(
             from: 0,
             to: orderedIDs.count,
@@ -640,16 +639,21 @@ enum BoundedHistoryPolicy {
         }
         let maximumAcceptedRows = NonnegativeIntPolicy.multiplying(
             candidateIDs.count,
-            maximumPhysicalRowsPerLogicalSession
+            maximumPhysicalRowsPerLogicalSession,
+            maximum: maximumRowsPerBatch
         )
         var descriptor = FetchDescriptor<StudySession>(predicate: predicate)
         descriptor.fetchLimit = NonnegativeIntPolicy.adding(
             maximumAcceptedRows,
             1
         )
-        let rows = try context.fetch(descriptor)
+        var rows = try context.fetch(descriptor)
+        try Task.checkCancellation()
 
         if rows.count > maximumAcceptedRows {
+            rows.removeAll()
+            // A larger batch can hit the cap with valid groups. Admit no
+            // partial group: split and re-read until both halves are exact.
             guard candidateIDs.count > 1 else {
                 return SessionBatchResolution(
                     oversizedLogicalGroupIDs: Set(candidateIDs)
@@ -687,14 +691,27 @@ enum BoundedHistoryPolicy {
         return result
     }
 
-    private static func isInsideRequestedWindow(
-        _ session: StudySession,
+    // Cache the SwiftData date before sorting. Only ties need further
+    // comparisons of the underlying models.
+    private static func presentedSessions<S: Collection>(
+        _ sessions: S,
         start: Date?,
-        end: Date?
-    ) -> Bool {
-        if let start, session.endAt < start { return false }
-        if let end, session.endAt >= end { return false }
-        return true
+        end: Date?,
+        order: SortOrder
+    ) -> [StudySession] where S.Element == StudySession {
+        var rows: [(session: StudySession, date: Date)] = []
+        rows.reserveCapacity(sessions.count)
+        for session in sessions {
+            let date = session.endAt
+            if let start, date < start { continue }
+            if let end, date >= end { continue }
+            rows.append((session, date))
+        }
+        rows.sort { lhs, rhs in
+            if lhs.date == rhs.date { return isPresentedBefore(lhs.session, rhs.session, order: order) }
+            return order == .forward ? lhs.date < rhs.date : lhs.date > rhs.date
+        }
+        return rows.map(\.session)
     }
 
     private static func isPresentedBefore(
@@ -907,7 +924,9 @@ enum LogPeriodPolicy {
         var day = calendar.startOfDay(for: interval.start)
         while day < interval.end, days.count < 32 {
             days.append(day)
-            guard let next = calendar.date(byAdding: .day, value: 1, to: day) else { break }
+            // The first instant after a midnight clock jump can be 01:00.
+            // Keep each tick at its own day's start, including the next one.
+            guard let next = calendar.dateInterval(of: .day, for: day)?.end, next > day else { break }
             day = next
         }
         return days
@@ -1109,9 +1128,14 @@ enum LogHistoryLoadPolicy {
         epochID: UUID?,
         period: LogView.Period,
         scenePhase: ScenePhase,
-        isCloudVerificationPending: Bool
+        isCloudVerificationPending: Bool,
+        now: Date = .now,
+        calendar: Calendar = .autoupdatingCurrent
     ) -> String {
-        "\(epochID?.uuidString ?? "pre-reset")|\(period.rawValue)|\(isVisible(scenePhase))|\(isCloudVerificationPending)"
+        let interval = LogPeriodPolicy.interval(for: period, now: now, calendar: calendar)
+        let start = interval?.start.timeIntervalSinceReferenceDate ?? 0
+        let end = interval?.end.timeIntervalSinceReferenceDate ?? 0
+        return "\(epochID?.uuidString ?? "pre-reset")|\(period.rawValue)|\(isVisible(scenePhase))|\(isCloudVerificationPending)|\(start)|\(end)"
     }
 
     static func recentHistoryKey(
@@ -1165,6 +1189,7 @@ struct LogView: View {
     @Environment(AppRouter.self) private var router
 #endif
     @State private var period: Period = .week
+    @State private var historyDate = Date.now
     @State private var selectedWrappedMonth: WrappedMonth?
     /// Nil until the first page arrives, so the first frames show
     /// placeholders instead of 「この期間の粒は、まだありません。」 over years
@@ -1399,8 +1424,19 @@ struct LogView: View {
         .task(id: monthSummaryKey) {
             await loadMonthSummaries(for: monthSummaryKey)
         }
+        // The screen can stay open over midnight. The load keys change
+        // only for a new week or month. An open day stays on its selection.
+        .onReceive(NotificationCenter.default.publisher(for: .NSCalendarDayChanged)) { _ in
+            historyDate = .now
+        }
+        .onReceive(NotificationCenter.default.publisher(for: UIApplication.significantTimeChangeNotification)) { _ in
+            historyDate = .now
+        }
         .onChange(of: LogHistoryLoadPolicy.isVisible(scenePhase)) { _, isVisible in
-            guard !isVisible else { return }
+            if isVisible {
+                historyDate = .now
+                return
+            }
             // Coming back from the background reads the milestones again,
             // like everything else on this screen.
             achievementLoadKey = nil
@@ -2023,7 +2059,8 @@ struct LogView: View {
             epochID: currentEpochID,
             period: period,
             scenePhase: scenePhase,
-            isCloudVerificationPending: aggregateProjectionPresentation.isCloudVerificationPending
+            isCloudVerificationPending: aggregateProjectionPresentation.isCloudVerificationPending,
+            now: historyDate
         )
     }
 
@@ -2044,7 +2081,8 @@ struct LogView: View {
         LogHistoryLoadPolicy.monthSummaryKey(
             epochID: currentEpochID,
             scenePhase: scenePhase,
-            isCloudVerificationPending: aggregateProjectionPresentation.isCloudVerificationPending
+            isCloudVerificationPending: aggregateProjectionPresentation.isCloudVerificationPending,
+            now: historyDate
         )
     }
 
@@ -2060,7 +2098,7 @@ struct LogView: View {
         let calendar = Calendar.autoupdatingCurrent
         let interval = LogPeriodPolicy.interval(
             for: period,
-            now: .now,
+            now: historyDate,
             calendar: calendar
         )
         do {
@@ -2205,7 +2243,7 @@ struct LogView: View {
         // Gregorian like the month titles, 年月, Wrapped and the card, so a
         // row opens the same month it is labelled with on any calendar.
         let calendar = PomoGemCalendar.gregorian
-        let now = Date.now
+        let now = historyDate
         do {
             let container = modelContext.container
             let summaries = try await readQueue.run {

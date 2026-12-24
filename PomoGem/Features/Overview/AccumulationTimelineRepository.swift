@@ -170,12 +170,9 @@ enum AccumulationTimelineYearPolicy {
 
         return try stride(from: newestYear, through: oldestYear, by: -1).map { year in
             guard let start = calendar.date(from: DateComponents(year: year, month: 1, day: 1)),
-                  let end = calendar.date(byAdding: .year, value: 1, to: start)
+                  let interval = calendar.dateInterval(of: .year, for: start)
             else { throw AccumulationTimelineRepositoryError.invalidCalendarInterval }
-            return AccumulationTimelineYear(
-                year: year,
-                interval: DateInterval(start: start, end: end)
-            )
+            return AccumulationTimelineYear(year: year, interval: interval)
         }
     }
 }
@@ -443,7 +440,7 @@ actor AccumulationTimelineRepository {
         for _ in 0 ..< AccumulationTimelineQueryPolicy.stabilityAttemptCount {
             try checkCancellation()
             let before = try snapshotStamp(currentEpochID: currentEpochID)
-            let metrics = try canonicalMetrics(
+            let history = try chronologicalSessions(
                 currentEpochID: currentEpochID,
                 interval: year.interval
             )
@@ -456,7 +453,7 @@ actor AccumulationTimelineRepository {
             )
             let summary = try makeYearSummary(
                 year: year,
-                metrics: metrics,
+                sessions: history,
                 calendar: calendar,
                 coverage: coverage
             )
@@ -482,14 +479,14 @@ actor AccumulationTimelineRepository {
         for _ in 0 ..< AccumulationTimelineQueryPolicy.stabilityAttemptCount {
             try checkCancellation()
             let before = try snapshotStamp(currentEpochID: currentEpochID)
-            let metrics = try canonicalMetrics(
+            let history = try chronologicalSessions(
                 currentEpochID: currentEpochID,
                 interval: interval
             )
-            let preview = representativeRecords(from: metrics)
+            let preview = representativeRecords(from: history)
             // The month is already exact and in memory: its days and themes
             // are one more pass over it, with no further query.
-            let entries = metrics.values.map(\.breakdownEntry)
+            let entries = history.reversed().map(AccumulationTimelineBreakdownPolicy.Entry.init(session:))
             let after = try snapshotStamp(currentEpochID: currentEpochID)
             let coverage = AccumulationTimelineStabilityPolicy.coverage(
                 before: before,
@@ -498,15 +495,15 @@ actor AccumulationTimelineRepository {
             )
             let summary = AccumulationTimelineMonthSummary(
                 monthStart: interval.start,
-                exactLocalCount: metrics.count,
-                exactLocalGrams: NonnegativeIntPolicy.sum(metrics.values.map(\.grams))
+                exactLocalCount: entries.count,
+                exactLocalGrams: NonnegativeIntPolicy.sum(entries.lazy.map(\.grams))
             )
             let detail = AccumulationTimelineMonthDetail(
                 summary: summary,
                 representativeRecords: preview,
                 days: AccumulationTimelineBreakdownPolicy.days(entries, calendar: calendar),
                 themes: AccumulationTimelineBreakdownPolicy.themes(entries),
-                totalSeconds: NonnegativeIntPolicy.sum(entries.map(\.seconds)),
+                totalSeconds: NonnegativeIntPolicy.sum(entries.lazy.map(\.seconds)),
                 coverage: coverage
             )
             if coverage.isLocallyStable { return detail }
@@ -525,28 +522,23 @@ actor AccumulationTimelineRepository {
         currentEpochID: UUID?,
         calendar: Calendar
     ) throws -> AccumulationTimelineDayDetail {
-        let start = calendar.startOfDay(for: dayStart)
-        guard let end = calendar.date(byAdding: .day, value: 1, to: start), end > start else {
+        // A local day may start at 01:00. Adding a day would then include
+        // the first hour of the following day in both drill-downs.
+        guard let interval = calendar.dateInterval(of: .day, for: dayStart) else {
             throw AccumulationTimelineRepositoryError.invalidCalendarInterval
         }
-        let interval = DateInterval(start: start, end: end)
 
         var lastResult: AccumulationTimelineDayDetail?
         for _ in 0 ..< AccumulationTimelineQueryPolicy.stabilityAttemptCount {
             try checkCancellation()
             let before = try snapshotStamp(currentEpochID: currentEpochID)
-            let metrics = try canonicalMetrics(
+            let history = try chronologicalSessions(
                 currentEpochID: currentEpochID,
                 interval: interval
             )
-            let newestFirst = metrics.values.sorted { lhs, rhs in
-                if lhs.endAt == rhs.endAt {
-                    return lhs.id.uuidString > rhs.id.uuidString
-                }
-                return lhs.endAt > rhs.endAt
-            }
-            let entries = newestFirst.map(\.breakdownEntry)
-            let sessions = newestFirst.map { HistorySessionSummary($0.session) }
+            let newestFirst = history.reversed()
+            let entries = newestFirst.map(AccumulationTimelineBreakdownPolicy.Entry.init(session:))
+            let sessions = newestFirst.map(HistorySessionSummary.init)
             let after = try snapshotStamp(currentEpochID: currentEpochID)
             let coverage = AccumulationTimelineStabilityPolicy.coverage(
                 before: before,
@@ -554,11 +546,11 @@ actor AccumulationTimelineRepository {
                 capturedAt: .now
             )
             let detail = AccumulationTimelineDayDetail(
-                dayStart: start,
+                dayStart: interval.start,
                 sessions: sessions,
                 themes: AccumulationTimelineBreakdownPolicy.themes(entries),
-                totalSeconds: NonnegativeIntPolicy.sum(entries.map(\.seconds)),
-                totalGrams: NonnegativeIntPolicy.sum(entries.map(\.grams)),
+                totalSeconds: NonnegativeIntPolicy.sum(entries.lazy.map(\.seconds)),
+                totalGrams: NonnegativeIntPolicy.sum(entries.lazy.map(\.grams)),
                 coverage: coverage
             )
             if coverage.isLocallyStable { return detail }
@@ -582,24 +574,58 @@ actor AccumulationTimelineRepository {
         calendar: Calendar
     ) throws -> [AccumulationRecentMonthSummary] {
         guard let currentMonth = calendar.dateInterval(of: .month, for: now),
-              let firstMonthStart = calendar.date(
+              let firstMonth = calendar.date(
                 byAdding: .month,
                 value: -(AccumulationTimelineQueryPolicy.recentMonthCount - 1),
                 to: currentMonth.start
-              )
+              ),
+              let firstMonthStart = calendar.dateInterval(of: .month, for: firstMonth)?.start
         else { throw AccumulationTimelineRepositoryError.invalidCalendarInterval }
 
+        let sessions = try chronologicalSessions(
+            currentEpochID: currentEpochID,
+            interval: DateInterval(start: firstMonthStart, end: currentMonth.end)
+        )
+        return try monthSummaries(for: sessions, calendar: calendar)
+    }
+
+    /// The finite reader resolves each logical ID once and returns rows by
+    /// ascending completion time and UUID. Preserve that order for the day
+    /// list and the latest 96 records in the month preview.
+    private func chronologicalSessions(
+        currentEpochID: UUID?,
+        interval: DateInterval
+    ) throws -> [StudySession] {
         let sessions = try BoundedHistoryPolicy.resolvedSessionsInFiniteInterval(
             context: modelContext,
             epochID: currentEpochID,
-            interval: DateInterval(start: firstMonthStart, end: currentMonth.end),
+            interval: interval,
             maximumPhysicalRows: BoundedHistoryPolicy.finiteIntervalSessionRowLimit
         )
+        try checkCancellation()
+        return sessions
+    }
+
+    private func monthSummaries(
+        for sessions: [StudySession],
+        calendar: Calendar
+    ) throws -> [AccumulationRecentMonthSummary] {
+        var month: DateInterval?
         var grouped: [Date: (count: Int, seconds: Int, grams: Int64)] = [:]
         for session in sessions {
             try checkCancellation()
-            guard let monthStart = calendar.dateInterval(of: .month, for: session.endAt)?.start else {
-                throw AccumulationTimelineRepositoryError.invalidCalendarInterval
+            let end = session.endAt
+            // DateInterval.contains includes the upper edge. A completion
+            // exactly at the next month's start belongs to the next month.
+            let monthStart: Date
+            if let month, month.start <= end, end < month.end {
+                monthStart = month.start
+            } else {
+                guard let interval = calendar.dateInterval(of: .month, for: end) else {
+                    throw AccumulationTimelineRepositoryError.invalidCalendarInterval
+                }
+                month = interval
+                monthStart = interval.start
             }
             let current = grouped[monthStart] ?? (0, 0, 0)
             grouped[monthStart] = (
@@ -619,16 +645,32 @@ actor AccumulationTimelineRepository {
         .sorted { $0.monthStart > $1.monthStart }
     }
 
-    private struct CanonicalMetric {
-        let session: StudySession
-
-        var id: UUID { session.id }
-        var endAt: Date { session.endAt }
-        var grams: Int64 { Int64(max(0, session.grams)) }
-        var breakdownEntry: AccumulationTimelineBreakdownPolicy.Entry {
-            AccumulationTimelineBreakdownPolicy.Entry(session: session)
+    private func makeYearSummary(
+        year: AccumulationTimelineYear,
+        sessions: [StudySession],
+        calendar: Calendar,
+        coverage: AccumulationTimelineCoverage
+    ) throws -> AccumulationTimelineYearSummary {
+        let months = try monthSummaries(for: sessions, calendar: calendar).map {
+            AccumulationTimelineMonthSummary(
+                monthStart: $0.monthStart,
+                exactLocalCount: $0.sessionCount,
+                exactLocalGrams: $0.grams
+            )
         }
-        var record: AccumulationRecord {
+        return AccumulationTimelineYearSummary(
+            year: year,
+            months: months,
+            exactLocalCount: sessions.count,
+            exactLocalGrams: NonnegativeIntPolicy.sum(months.lazy.map(\.exactLocalGrams)),
+            coverage: coverage
+        )
+    }
+
+    private func representativeRecords(
+        from sessions: [StudySession]
+    ) -> [AccumulationRecord] {
+        sessions.suffix(AccumulationTimelineQueryPolicy.representativeRecordLimit).map { session in
             AccumulationRecord(
                 id: session.id,
                 date: session.endAt,
@@ -642,73 +684,6 @@ actor AccumulationTimelineRepository {
                 isRepresentedByLocalAggregate: false
             )
         }
-
-    }
-
-    private func canonicalMetrics(
-        currentEpochID: UUID?,
-        interval: DateInterval
-    ) throws -> [UUID: CanonicalMetric] {
-        let sessions = try BoundedHistoryPolicy.resolvedSessionsInFiniteInterval(
-            context: modelContext,
-            epochID: currentEpochID,
-            interval: interval,
-            maximumPhysicalRows: BoundedHistoryPolicy.finiteIntervalSessionRowLimit
-        )
-        var values: [UUID: CanonicalMetric] = [:]
-        values.reserveCapacity(sessions.count)
-        for session in sessions {
-            try checkCancellation()
-            values[session.id] = CanonicalMetric(session: session)
-        }
-        return values
-    }
-
-    private func makeYearSummary(
-        year: AccumulationTimelineYear,
-        metrics: [UUID: CanonicalMetric],
-        calendar: Calendar,
-        coverage: AccumulationTimelineCoverage
-    ) throws -> AccumulationTimelineYearSummary {
-        var grouped: [Date: (count: Int, grams: Int64)] = [:]
-        for metric in metrics.values {
-            guard let monthStart = calendar.dateInterval(of: .month, for: metric.endAt)?.start else {
-                throw AccumulationTimelineRepositoryError.invalidCalendarInterval
-            }
-            let current = grouped[monthStart] ?? (0, 0)
-            grouped[monthStart] = (
-                NonnegativeIntPolicy.adding(current.count, 1),
-                NonnegativeIntPolicy.adding(current.grams, metric.grams)
-            )
-        }
-        let months = grouped.map { monthStart, value in
-            AccumulationTimelineMonthSummary(
-                monthStart: monthStart,
-                exactLocalCount: value.count,
-                exactLocalGrams: value.grams
-            )
-        }
-        .sorted { $0.monthStart > $1.monthStart }
-        return AccumulationTimelineYearSummary(
-            year: year,
-            months: months,
-            exactLocalCount: metrics.count,
-            exactLocalGrams: NonnegativeIntPolicy.sum(metrics.values.map(\.grams)),
-            coverage: coverage
-        )
-    }
-
-    private func representativeRecords(
-        from metrics: [UUID: CanonicalMetric]
-    ) -> [AccumulationRecord] {
-        let newest = metrics.values.sorted { lhs, rhs in
-            if lhs.endAt == rhs.endAt {
-                return lhs.id.uuidString > rhs.id.uuidString
-            }
-            return lhs.endAt > rhs.endAt
-        }
-        .prefix(AccumulationTimelineQueryPolicy.representativeRecordLimit)
-        return newest.reversed().map(\.record)
     }
 
     private func snapshotStamp(

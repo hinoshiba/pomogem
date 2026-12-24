@@ -29,8 +29,8 @@ extension AccumulationTimelineRepository {
             logicalLimit: BoundedHistoryPolicy.periodSessionLimit
         )
         try Task.checkCancellation()
-        let records = StudySessionSyncPolicy.canonicalSessions(from: page.sessions)
-            .map(LogSessionRecord.init)
+        // The bounded reader has already resolved all physical copies.
+        let records = page.sessions.map(LogSessionRecord.init)
         return LogPeriodContent(
             period: period,
             epochID: currentEpochID,

@@ -198,6 +198,7 @@ extension ShareSelectionModel {
         let markers = input.resetSnapshots
         let includeManual = input.includeManual
         let scope = input.scope
+        let containsDate = scope.dateFilter()
         let allowsSummaries = input.allowsAggregateSummaries
 
         let sessions = input.storedSessions.filter {
@@ -308,7 +309,7 @@ extension ShareSelectionModel {
         case .all:
             scopedSessions = uniqueSessions
         case .month:
-            scopedSessions = uniqueSessions.filter { scope.contains($0.endAt) }
+            scopedSessions = uniqueSessions.filter { containsDate($0.endAt) }
         case let .aggregate(id, _):
             if !allowsSummaries {
                 scopedSessions = []
@@ -355,7 +356,7 @@ extension ShareSelectionModel {
         case .all:
             scopedAchievements = uniqueAchievements
         case .month:
-            scopedAchievements = uniqueAchievements.filter { scope.contains($0.achievedAt) }
+            scopedAchievements = uniqueAchievements.filter { containsDate($0.achievedAt) }
         case .aggregate:
             scopedAchievements = []
         }

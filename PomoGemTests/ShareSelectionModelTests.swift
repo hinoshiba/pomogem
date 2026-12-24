@@ -220,6 +220,27 @@ final class ShareSelectionModelTests: XCTestCase {
         XCTAssertEqual(model.achievements.map(\.id), [septemberStone.id])
     }
 
+    func testMonthlyCardsIncludeTheFirstInstantOfEachMonthExactlyOnce() throws {
+        let september = try XCTUnwrap(calendar.date(from: DateComponents(year: 2026, month: 9, day: 1)))
+        let october = try XCTUnwrap(calendar.dateInterval(of: .month, for: september)?.end)
+        let last = session(endingAt: october.addingTimeInterval(-1), minutes: 25)
+        let first = session(endingAt: october, minutes: 60)
+        let septemberStone = AchievementStone(kind: .perfectScore, achievedAt: last.endAt)
+        let octoberStone = AchievementStone(kind: .examPass, achievedAt: first.endAt)
+        context.insert(septemberStone)
+        context.insert(octoberStone)
+        try context.save()
+
+        var input = makeInput(sessions: [last, first], achievements: [septemberStone, octoberStone])
+        for (month, session, stone) in [(september, last, septemberStone), (october, first, octoberStone)] {
+            input.scope = .month(month)
+            let card = ShareSelectionModel.make(input)
+            XCTAssertEqual(card.sessions.map(\.id), [session.id])
+            XCTAssertEqual(card.achievements.map(\.id), [stone.id])
+            XCTAssertEqual(card.totalGrams, session.grams)
+        }
+    }
+
     func testAggregateMembershipLookupMatchesAFullScanOfPublicMembersPerRoot() throws {
         let now = Date.now
         let subjects = ["#E85D4A", "#4AA8E8", "#7BD88F"].enumerated().map { index, hex in
