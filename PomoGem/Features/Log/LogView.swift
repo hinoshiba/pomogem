@@ -196,9 +196,11 @@ enum BoundedHistoryPolicy {
             // Extent reads need only one exact edge. Start with that row
             // plus the partial-page sentinel. If a conflicting copy or
             // unsupported row leaves the edge unproved, continue with
-            // normal pages under the same cumulative scan limit.
+            // the original page before advancing. Otherwise a two-row
+            // probe could pull row 257 into the first 256-row decision.
             let initialEdge = cursor == nil && limit == 1
-            let fetchLimit = min(initialEdge ? 2 : pageSize, scanLimit - scanned)
+            let remainingInPage = pageSize - (scanned % pageSize)
+            let fetchLimit = min(initialEdge ? 2 : remainingInPage, scanLimit - scanned)
             let descriptor: FetchDescriptor<StudySession>
             if let cursor {
                 descriptor = sessionDescriptor(

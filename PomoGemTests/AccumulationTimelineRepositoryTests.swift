@@ -112,6 +112,68 @@ final class AccumulationTimelineRepositoryTests: XCTestCase {
         XCTAssertTrue(page.boundaryIsProven)
     }
 
+    func testEdgeProbeKeepsTheOriginalPageBoundaryAfterLeadingCopies() throws {
+        let directory = FileManager.default.temporaryDirectory
+            .appendingPathComponent("TimelineEdge-\(UUID().uuidString)")
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: directory) }
+
+        let base = date(year: 2024, month: 1, day: 1)
+        for order in [SortOrder.forward, .reverse] {
+            let ascending = (0 ..< 257).map { _ in UUID() }.sorted()
+            let ids = order == .forward ? ascending : Array(ascending.reversed())
+            for tied in [false, true] {
+                for unsupportedRow in [256, 257] {
+                    let label = "\(order), tied dates \(tied), unsupported row \(unsupportedRow)"
+                    let url = directory.appendingPathComponent("\(UUID().uuidString).store")
+                    let container = try makeContainer(url: url)
+                    let context = container.mainContext
+                    let epoch = UUID()
+                    // The first two rows are copies, forcing the probe to continue.
+                    // Row 258 keeps the 257-row scan cap short of the raw end.
+                    for row in 1 ... 258 {
+                        let index = max(0, row - 2)
+                        let offset = Double(order == .forward ? index : -index)
+                        insertSession(
+                            id: ids[index], in: context,
+                            endAt: tied ? base : base.addingTimeInterval(offset),
+                            grams: row == unsupportedRow ? 600 : 250, epochID: epoch
+                        )
+                    }
+                    try context.save()
+
+                    func read(_ mode: BoundedHistoryPolicy.SessionPageResolutionMode) throws
+                        -> BoundedHistoryPolicy.ResolvedSessionPage {
+                        try BoundedHistoryPolicy.resolvedSessionPage(
+                            context: context, epochID: epoch, order: order, logicalLimit: 1, mode: mode
+                        )
+                    }
+                    let lowerBound = try read(.lowerBound)
+                    XCTAssertEqual(lowerBound.sessions.map(\.id), [ids[0]], label)
+                    XCTAssertTrue(lowerBound.isPartial, label)
+                    if unsupportedRow == 256 {
+                        XCTAssertFalse(lowerBound.boundaryIsProven, label)
+                        XCTAssertEqual(lowerBound.scannedPhysicalRowCount, 257, label)
+                        XCTAssertThrowsError(try read(.failClosed), label) { error in
+                            XCTAssertEqual(error as? BoundedHistoryPolicy.SessionResolutionError, .candidateScanLimitExceeded)
+                        }
+                    } else {
+                        XCTAssertTrue(lowerBound.boundaryIsProven, label)
+                        XCTAssertEqual(lowerBound.scannedPhysicalRowCount, 256, label)
+                        do {
+                            let page = try read(.failClosed)
+                            XCTAssertEqual(page.sessions.map(\.id), [ids[0]], label)
+                            XCTAssertTrue(page.boundaryIsProven, label)
+                            XCTAssertEqual(page.scannedPhysicalRowCount, 256, label)
+                        } catch {
+                            XCTFail("\(label) should resolve before the unsupported row, got \(error)")
+                        }
+                    }
+                }
+            }
+        }
+    }
+
     func testTimelineQuarantinesUnsupportedRowsFromExtentAndMetrics() async throws {
         let container = try makeContainer()
         let context = container.mainContext
