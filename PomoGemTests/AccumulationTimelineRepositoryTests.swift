@@ -61,6 +61,57 @@ final class AccumulationTimelineRepositoryTests: XCTestCase {
         XCTAssertEqual(extent.newestDate, newest)
     }
 
+    func testEdgeProbeContinuesUntilTheCanonicalBoundaryIsProven() throws {
+        let container = try makeContainer()
+        let context = container.mainContext
+        let first = date(year: 2024, month: 1, day: 1)
+        let ids = (0 ..< 12).map { _ in UUID() }
+        for (offset, id) in ids.enumerated() {
+            insertSession(id: id, in: context, endAt: first.addingTimeInterval(Double(offset)), epochID: nil)
+        }
+        try context.save()
+        let ordinary = try BoundedHistoryPolicy.resolvedSessionPage(
+            context: context, epochID: nil, order: .forward, logicalLimit: 1
+        )
+        XCTAssertEqual(ordinary.scannedPhysicalRowCount, 2)
+        XCTAssertEqual(ordinary.sessions.map(\.id), [ids[0]])
+        XCTAssertTrue(ordinary.boundaryIsProven)
+
+        // Both first candidates have a canonical copy beyond the probe.
+        // The next logical record now defines the actual edge.
+        for id in ids.prefix(2) {
+            let end = first.addingTimeInterval(60)
+            context.insert(StudySession(
+                id: id, startAt: end.addingTimeInterval(-1_500), endAt: end,
+                seconds: 1_500, source: .timerDemoted, grams: 250, deviceDayKey: "edge"
+            ))
+        }
+        try context.save()
+        let moved = try BoundedHistoryPolicy.resolvedSessionPage(
+            context: context, epochID: nil, order: .forward, logicalLimit: 1
+        )
+        XCTAssertEqual(moved.sessions.map(\.id), [ids[2]])
+        XCTAssertTrue(moved.boundaryIsProven)
+        XCTAssertGreaterThan(moved.scannedPhysicalRowCount, ordinary.scannedPhysicalRowCount)
+    }
+
+    func testEdgeProbeWithOnlyTwoCopiesDoesNotReportMoreHistory() throws {
+        let container = try makeContainer()
+        let context = container.mainContext
+        let end = date(year: 2024, month: 1, day: 1)
+        let id = UUID()
+        for _ in 0 ..< 2 {
+            insertSession(id: id, in: context, endAt: end, epochID: nil)
+        }
+        try context.save()
+        let page = try BoundedHistoryPolicy.resolvedSessionPage(
+            context: context, epochID: nil, logicalLimit: 1
+        )
+        XCTAssertEqual(page.sessions.map(\.id), [id])
+        XCTAssertFalse(page.isPartial)
+        XCTAssertTrue(page.boundaryIsProven)
+    }
+
     func testTimelineQuarantinesUnsupportedRowsFromExtentAndMetrics() async throws {
         let container = try makeContainer()
         let context = container.mainContext
@@ -287,6 +338,86 @@ final class AccumulationTimelineRepositoryTests: XCTestCase {
         XCTAssertTrue(detail.coverage.isLocallyStable)
     }
 
+    func testSQLiteHistoryOrderIsStableAcrossBatchesWithEqualCompletionTimes() async throws {
+        let directory = FileManager.default.temporaryDirectory
+            .appendingPathComponent("TimelineOrder-\(UUID().uuidString)")
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let container = try makeContainer(url: directory.appendingPathComponent("timeline.store"))
+        let context = container.mainContext
+        let end = date(year: 2024, month: 2, day: 29)
+        let ids = (0 ..< 300).map { _ in UUID() }
+        for id in ids {
+            insertSession(id: id, in: context, endAt: end, epochID: nil)
+        }
+        insertSession(id: ids[0], in: context, endAt: end, epochID: nil)
+        try context.save()
+
+        let repository = AccumulationTimelineRepository(modelContainer: container)
+        let day = try await repository.dayDetail(dayStart: end, currentEpochID: nil, calendar: calendar)
+        let month = try await repository.monthDetail(monthStart: end, currentEpochID: nil, calendar: calendar)
+        let ordered = ids.sorted { $0.uuidString < $1.uuidString }
+        // The requested boundary is on the second physical page. Ties
+        // must compare identically in the SQLite cursor and in memory.
+        for order in [SortOrder.forward, .reverse] {
+            let page = try BoundedHistoryPolicy.resolvedSessionPage(
+                context: context, epochID: nil, order: order, logicalLimit: 275
+            )
+            let presentation = order == .forward ? ordered : Array(ordered.reversed())
+            XCTAssertEqual(page.sessions.map(\.id), Array(presentation.prefix(275)))
+            XCTAssertTrue(page.isPartial)
+            XCTAssertTrue(page.boundaryIsProven)
+        }
+        XCTAssertEqual(day.sessions.map(\.id), Array(ordered.reversed()))
+        XCTAssertEqual(month.representativeRecords.map(\.id), Array(ordered.suffix(96)))
+        XCTAssertEqual(month.summary.exactLocalCount, ordered.count)
+        XCTAssertEqual(month.summary.exactLocalGrams, day.totalGrams)
+    }
+
+    func testFiniteIntervalRejectsOversizedReplicaGroupEvenInALargeBatch() throws {
+        let container = try makeContainer()
+        let context = container.mainContext
+        let end = date(year: 2024, month: 2, day: 29)
+        let interval = try XCTUnwrap(calendar.dateInterval(of: .month, for: end))
+        for _ in 0 ..< 255 {
+            insertSession(in: context, endAt: end, epochID: nil)
+        }
+        let duplicate = UUID()
+        for _ in 0 ... BoundedHistoryPolicy.maximumPhysicalRowsPerLogicalSession {
+            insertSession(id: duplicate, in: context, endAt: end, epochID: nil)
+        }
+        try context.save()
+
+        XCTAssertThrowsError(try BoundedHistoryPolicy.resolvedSessionsInFiniteInterval(
+            context: context, epochID: nil, interval: interval, maximumPhysicalRows: 1_024
+        )) { error in
+            XCTAssertEqual(error as? BoundedHistoryPolicy.SessionResolutionError, .logicalReplicaLimitExceeded)
+        }
+    }
+
+    func testDenseReplicaBatchesSplitWithoutDiscardingSupportedSessions() throws {
+        let container = try makeContainer()
+        let context = container.mainContext
+        let epoch = UUID()
+        let start = date(year: 2024, month: 6, day: 1)
+        let interval = try XCTUnwrap(calendar.dateInterval(of: .month, for: start))
+        // 32 full groups and one extra row reach the 8,193-row sentinel.
+        // Only an individual logical group over 256 copies is unsupported.
+        let ids = (0 ... 32).map { _ in UUID() }
+        for (offset, id) in ids.enumerated() {
+            let end = start.addingTimeInterval(Double(offset))
+            let copies = offset == 32 ? 1 : BoundedHistoryPolicy.maximumPhysicalRowsPerLogicalSession
+            for _ in 0 ..< copies {
+                insertSession(id: id, in: context, endAt: end, epochID: epoch)
+            }
+            try context.save()
+        }
+        let sessions = try BoundedHistoryPolicy.resolvedSessionsInFiniteInterval(
+            context: context, epochID: epoch, interval: interval, maximumPhysicalRows: 8_193
+        )
+        XCTAssertEqual(sessions.map(\.id), ids)
+    }
+
     func testRecentMonthSummariesAreExactForTwelveMonths() async throws {
         let container = try makeContainer()
         let context = container.mainContext
@@ -466,6 +597,50 @@ final class AccumulationTimelineRepositoryTests: XCTestCase {
         )
     }
 
+    func testMidnightRefreshChangesOnlyAffectedPeriodsAndPreservesTheSelectedDay() async throws {
+        // February 1, 2026 is a Sunday. The month turns for everyone,
+        // while a Monday-first calendar stays in the same week.
+        let midnight = date(year: 2026, month: 2, day: 1)
+        let before = midnight.addingTimeInterval(-1)
+        let selected = HistoryDaySelection(dayStart: calendar.startOfDay(for: before))
+        for firstWeekday in [1, 2] {
+            var local = calendar
+            local.firstWeekday = firstWeekday
+            func key(_ period: LogView.Period, _ now: Date) -> String {
+                LogHistoryLoadPolicy.periodKey(
+                    epochID: nil, period: period, scenePhase: .active,
+                    isCloudVerificationPending: false, now: now, calendar: local
+                )
+            }
+            XCTAssertNotEqual(key(.month, before), key(.month, midnight))
+            XCTAssertEqual(key(.week, before) == key(.week, midnight), firstWeekday == 2)
+            for period in [LogView.Period.week, .month] {
+                XCTAssertEqual(key(period, midnight), key(period, midnight.addingTimeInterval(3_600)))
+            }
+        }
+
+        let container = try makeContainer()
+        let context = container.mainContext
+        let earlier = UUID()
+        let later = UUID()
+        insertSession(id: earlier, in: context, endAt: before, epochID: nil)
+        insertSession(id: later, in: context, endAt: midnight, epochID: nil)
+        try context.save()
+        let repository = AccumulationTimelineRepository(modelContainer: container)
+        let refreshed = try await repository.logPeriodContent(
+            period: .month,
+            interval: LogPeriodPolicy.interval(for: .month, now: midnight, calendar: calendar),
+            calendar: calendar,
+            currentEpochID: nil
+        )
+        let detail = try await repository.dayDetail(
+            dayStart: selected.dayStart, currentEpochID: nil, calendar: calendar
+        )
+        XCTAssertEqual(refreshed.records.map(\.id), [later])
+        XCTAssertEqual(detail.dayStart, selected.id)
+        XCTAssertEqual(detail.sessions.map(\.id), [earlier])
+    }
+
     func testMonthDetailBreaksTheMonthIntoDaysAndThemesOnce() async throws {
         let container = try makeContainer()
         let context = container.mainContext
@@ -598,6 +773,76 @@ final class AccumulationTimelineRepositoryTests: XCTestCase {
         XCTAssertEqual(detail.totalGrams, 850)
         XCTAssertEqual(detail.themes.map(\.name), ["数学"])
         XCTAssertTrue(detail.coverage.isLocallyStable)
+    }
+
+    func testSkippedMidnightDoesNotCarryAnHourIntoTheNextDay() async throws {
+        var local = calendar
+        local.timeZone = try XCTUnwrap(TimeZone(identifier: "America/Sao_Paulo"))
+        // The clock went straight from 23:59 to 01:00 on 4 November 2018.
+        let first = try XCTUnwrap(local.date(from: DateComponents(year: 2018, month: 11, day: 4, hour: 1)))
+        let next = try XCTUnwrap(local.date(from: DateComponents(year: 2018, month: 11, day: 5)))
+        XCTAssertEqual(next.timeIntervalSince(first), 23 * 3_600)
+        let container = try makeContainer()
+        let context = container.mainContext
+        let epoch = UUID()
+        let ends = [first, next.addingTimeInterval(-1), next, next.addingTimeInterval(1_800)]
+        for end in ends {
+            insertSession(in: context, endAt: end, epochID: epoch)
+        }
+        try context.save()
+
+        let repository = AccumulationTimelineRepository(modelContainer: container)
+        let shortDay = try await repository.dayDetail(dayStart: first, currentEpochID: epoch, calendar: local)
+        let followingDay = try await repository.dayDetail(dayStart: next, currentEpochID: epoch, calendar: local)
+        XCTAssertEqual(shortDay.sessions.map(\.endAt), Array(ends.prefix(2).reversed()))
+        XCTAssertEqual(followingDay.sessions.map(\.endAt), Array(ends.suffix(2).reversed()))
+        XCTAssertEqual(shortDay.totalGrams + followingDay.totalGrams, 1_000)
+
+        let month = try XCTUnwrap(local.dateInterval(of: .month, for: first))
+        let ticks = LogPeriodPolicy.days(in: month, calendar: local)
+        XCTAssertEqual(ticks.count, 30)
+        XCTAssertEqual(ticks[3], first)
+        XCTAssertEqual(ticks[4], next)
+        XCTAssertEqual(ticks, ticks.map { local.startOfDay(for: $0) })
+    }
+
+    func testRecentMonthsStartAtFirstLocalInstantEvenAfterAMidnightJump() async throws {
+        var local = calendar
+        local.timeZone = try XCTUnwrap(TimeZone(identifier: "America/Asuncion"))
+        // October 2023 starts at 01:00 here. November 2022 starts at 00:00.
+        let now = try XCTUnwrap(local.date(from: DateComponents(year: 2023, month: 10, day: 15)))
+        let start = try XCTUnwrap(local.date(from: DateComponents(year: 2022, month: 11, day: 1)))
+        let end = try XCTUnwrap(local.date(from: DateComponents(year: 2023, month: 11, day: 1)))
+        let container = try makeContainer()
+        let context = container.mainContext
+        for date in [start.addingTimeInterval(-1), start, start.addingTimeInterval(1_800),
+                     end.addingTimeInterval(-1), end] {
+            insertSession(in: context, endAt: date, epochID: nil)
+        }
+        try context.save()
+
+        let months = try await AccumulationTimelineRepository(modelContainer: container)
+            .recentMonthSummaries(endingAt: now, currentEpochID: nil, calendar: local)
+        XCTAssertEqual(months.map(\.sessionCount), [1, 2])
+        XCTAssertEqual(months.map(\.grams), [250, 500])
+        XCTAssertEqual(months.last?.monthStart, start)
+    }
+
+    func testYearStartingAfterMidnightEndsAtTheNextYearsFirstInstant() throws {
+        var local = calendar
+        local.timeZone = try XCTUnwrap(TimeZone(identifier: "Asia/Kathmandu"))
+        // Nepal advanced its clock by fifteen minutes at the start of 1986.
+        let date = try XCTUnwrap(local.date(from: DateComponents(year: 1986, month: 6, day: 1)))
+        let edge = AccumulationTimelineEdge(id: UUID(), date: date)
+        let extent = AccumulationTimelineExtent(
+            currentEpochID: nil,
+            stamp: AccumulationTimelineSnapshotStamp(rawRowCount: 1, oldest: edge, newest: edge),
+            capturedAt: date
+        )
+        let years = try AccumulationTimelineYearPolicy.years(in: extent, calendar: local)
+        let year = try XCTUnwrap(years.first)
+        XCTAssertEqual(local.component(.minute, from: year.interval.start), 15)
+        XCTAssertEqual(year.interval.end, local.date(from: DateComponents(year: 1987, month: 1, day: 1)))
     }
 
     func testFortyYearExtentCreatesNewestFirstBoundedYearList() throws {
@@ -746,7 +991,7 @@ final class AccumulationTimelineRepositoryTests: XCTestCase {
         ))
     }
 
-    private func makeContainer() throws -> ModelContainer {
+    private func makeContainer(url: URL? = nil) throws -> ModelContainer {
         let schema = Schema([
             Subject.self,
             StudySession.self,
@@ -760,15 +1005,16 @@ final class AccumulationTimelineRepositoryTests: XCTestCase {
             SyncedFocusTimer.self,
             FocusTimerDeviceClaim.self
         ])
-        return try ModelContainer(
-            for: schema,
-            configurations: [ModelConfiguration(
-                "AccumulationTimelineRepositoryTests-\(UUID().uuidString)",
-                schema: schema,
-                isStoredInMemoryOnly: true,
-                cloudKitDatabase: .none
-            )]
-        )
+        let name = "AccumulationTimelineRepositoryTests-\(UUID().uuidString)"
+        let configuration: ModelConfiguration
+        if let url {
+            configuration = ModelConfiguration(name, schema: schema, url: url, cloudKitDatabase: .none)
+        } else {
+            configuration = ModelConfiguration(
+                name, schema: schema, isStoredInMemoryOnly: true, cloudKitDatabase: .none
+            )
+        }
+        return try ModelContainer(for: schema, configurations: [configuration])
     }
 }
 

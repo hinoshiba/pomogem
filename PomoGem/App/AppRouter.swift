@@ -35,16 +35,21 @@ enum ShareScope: Equatable {
     case month(Date)
     case aggregate(id: UUID, monthLabel: String)
 
-    /// Months are Gregorian, as `periodLabel` names them.
-    func contains(_ date: Date, calendar: Calendar = PomoGemCalendar.gregorian) -> Bool {
+    /// Resolve the Gregorian month once per card. A completion or stone at
+    /// midnight on the first of the next month belongs only to that month.
+    func dateFilter(calendar: Calendar = PomoGemCalendar.gregorian) -> (Date) -> Bool {
         switch self {
         case .all:
-            return true
+            return { _ in true }
         case let .month(monthStart):
-            return calendar.dateInterval(of: .month, for: monthStart)?.contains(date) ?? false
+            guard let month = calendar.dateInterval(of: .month, for: monthStart) else {
+                return { _ in false }
+            }
+            let dates = month.start ..< month.end
+            return { dates.contains($0) }
         case .aggregate:
             // Aggregate membership is ID-based and cannot be inferred from a date.
-            return false
+            return { _ in false }
         }
     }
 

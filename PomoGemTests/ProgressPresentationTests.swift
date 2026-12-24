@@ -1498,6 +1498,15 @@ final class ProgressPresentationTests: XCTestCase {
             let week = try XCTUnwrap(WeeklyProgressPolicy.week(containing: now, calendar: calendar))
             XCTAssertEqual(week, calendar.dateInterval(of: .weekOfYear, for: now))
             XCTAssertEqual(
+                WeeklyProgressPolicy.completionCount(
+                    dates: [week.start, week.end.addingTimeInterval(-1), week.end],
+                    at: now,
+                    calendar: calendar
+                ),
+                2,
+                "The first instant of next week belongs only to that week"
+            )
+            XCTAssertEqual(
                 calendar.component(.weekday, from: week.start),
                 firstWeekday,
                 "The week must start on the person's first weekday"
