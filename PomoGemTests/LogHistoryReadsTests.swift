@@ -188,6 +188,67 @@ final class LogHistoryReadsTests: XCTestCase {
         )
     }
 
+    func testArchiveResolvesTheVisibleRecordOnceAndKeepsEachLayerIndependent() throws {
+        let start = date(2026, 1, 1, 8)
+        let epoch = UUID()
+        let shared = UUID()
+        func record(_ id: UUID, at offset: TimeInterval, manual: Bool) -> LogSessionRecord {
+            let end = start.addingTimeInterval(offset)
+            let seconds = manual ? 1_800 : 1_500
+            return LogSessionRecord(StudySession(
+                id: id, startAt: end.addingTimeInterval(-Double(seconds)), endAt: end,
+                seconds: seconds, source: manual ? .manual : .timer, deviceDayKey: "log-visible",
+                subjectNameSnapshot: manual ? "Reading" : "Practice",
+                subjectColorHexSnapshot: "#2457C5", dataEpochID: epoch
+            ))
+        }
+        func layer(_ ids: [UUID], offset: TimeInterval = 0) -> LogLegacyLayer {
+            LogLegacyLayer(Stratum(
+                id: UUID(), bakedAt: start.addingTimeInterval(offset), pebbleCount: 10,
+                heightPt: 4, colorMixJSON: "[]", monthLabel: "2026年1月",
+                sessionIDs: ids, dataEpochID: epoch
+            ))
+        }
+
+        let visible = record(shared, at: 3_600, manual: true)
+        let stale = record(shared, at: 0, manual: false)
+        let latest = record(UUID(), at: 7_200, manual: false)
+        let both = layer([visible.id, latest.id])
+        let overlap = layer([visible.id])
+        let missing = layer([UUID()], offset: 10)
+        let archive = LogAggregateArchive(
+            roots: [], legacyLayers: [both, missing, overlap], isPartial: false, cacheStamp: nil
+        )
+        let items = archive.items(period: [visible, visible], recent: [stale, latest, latest])
+        XCTAssertEqual(items.map(\.id), [missing.id] + [both.id, overlap.id].sorted { $0.uuidString > $1.uuidString })
+        XCTAssertEqual(items.first, LogAggregateArchiveItem(legacy: missing, members: []))
+        XCTAssertEqual(items.first?.measuredPebbleCount, 10)
+        XCTAssertEqual(items.first?.manualPebbleCount, 0)
+        XCTAssertEqual(
+            items.first { $0.id == both.id },
+            LogAggregateArchiveItem(legacy: both, members: [visible, latest])
+        )
+        let mixed = try XCTUnwrap(items.first { $0.id == both.id })
+        XCTAssertEqual(mixed.measuredPebbleCount, 1)
+        XCTAssertEqual(mixed.manualPebbleCount, 1)
+        XCTAssertEqual(mixed.periodStart, visible.startAt)
+        XCTAssertEqual(mixed.periodEnd, latest.endAt)
+
+        // Additional unrelated records exercise the sparse lookup path.
+        let others = (0..<12).map { record(UUID(), at: Double($0), manual: false) }
+        XCTAssertEqual(
+            archive.items(period: [visible] + others, recent: [stale, latest, latest]),
+            items
+        )
+        let repeated = try XCTUnwrap(items.first { $0.id == overlap.id })
+        XCTAssertEqual(repeated, LogAggregateArchiveItem(legacy: overlap, members: [visible]))
+        XCTAssertEqual(repeated.manualPebbleCount, 1)
+        XCTAssertEqual(repeated.measuredPebbleCount, 0)
+        XCTAssertEqual(repeated.periodStart, visible.startAt)
+        XCTAssertEqual(repeated.periodEnd, visible.endAt)
+        XCTAssertEqual(LogAggregateArchive.empty.items(period: [visible], recent: [latest]), [])
+    }
+
     func testRecentContentMatchesTheNewestThirtyAndTheArchiveRoots() async throws {
         let container = try makeContainer()
         let context = container.mainContext

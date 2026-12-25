@@ -1927,7 +1927,7 @@ struct LogView: View {
             }
         } else if !items.isEmpty {
             PomoGemCard {
-                VStack(alignment: .leading, spacing: 16) {
+                LazyVStack(alignment: .leading, spacing: 16) {
                     VStack(alignment: .leading, spacing: 4) {
                         Text("結晶アーカイブ", tableName: "Log", comment: "Log section title: the jar's crystals")
                             .pomogemSectionTitle()
@@ -1949,9 +1949,11 @@ struct LogView: View {
                     }
 
                     ForEach(items) { item in
-                        AggregateArchiveRow(item: item)
-                        if item.id != items.last?.id {
-                            Divider().overlay(PomoGemTheme.glassEdge.opacity(0.08))
+                        VStack(alignment: .leading, spacing: 16) {
+                            AggregateArchiveRow(item: item)
+                            if item.id != items.last?.id {
+                                Divider().overlay(PomoGemTheme.glassEdge.opacity(0.08))
+                            }
                         }
                     }
                 }
@@ -1959,20 +1961,9 @@ struct LogView: View {
         }
     }
 
-    /// Only roots are shown (see `logRecentContent`). A legacy layer lists
-    /// the records on screen that it holds.
     private var aggregateArchiveItems: [LogAggregateArchiveItem] {
         guard let archive = shownAggregateArchive else { return [] }
-        let legacy = archive.legacyLayers.map { layer in
-            LogAggregateArchiveItem(
-                legacy: layer,
-                members: uniqueRecords.filter { layer.sessionIDs.contains($0.id) }
-            )
-        }
-        return (archive.roots + legacy).sorted { lhs, rhs in
-            if lhs.createdAt == rhs.createdAt { return lhs.id.uuidString > rhs.id.uuidString }
-            return lhs.createdAt > rhs.createdAt
-        }
+        return archive.items(period: periodRecords, recent: shownRecentContent?.records ?? [])
     }
 
     private var shownAggregateArchive: LogAggregateArchive? {
@@ -1981,14 +1972,6 @@ struct LogView: View {
             currentEpochID: currentEpochID,
             projection: aggregateProjectionPresentation
         )
-    }
-
-    /// The period page and the newest thirty, each record once.
-    private var uniqueRecords: [LogSessionRecord] {
-        var seen = Set<UUID>()
-        return (periodRecords + (shownRecentContent?.records ?? [])).filter {
-            seen.insert($0.id).inserted
-        }
     }
 
     private var recentHistory: some View {
@@ -2609,10 +2592,8 @@ struct LogAggregateArchiveItem: Identifiable, Equatable, Sendable {
         level = StrataMath.decimalAggregateLevel(forPebbleCount: layer.pebbleCount)
         pebbleCount = layer.pebbleCount
         grams = layer.grams
-        measuredPebbleCount = members.isEmpty
-            ? layer.pebbleCount
-            : members.filter { $0.source.isMeasured }.count
-        manualPebbleCount = members.filter { !$0.source.isMeasured }.count
+        manualPebbleCount = members.lazy.filter { !$0.source.isMeasured }.count
+        measuredPebbleCount = members.isEmpty ? layer.pebbleCount : members.count - manualPebbleCount
         let rewards = RareRewardCounts.total(members.map(\.rareRewardCounts))
         goldPebbleCount = rewards.goldCount
         prismPebbleCount = rewards.prismCount
@@ -2627,8 +2608,8 @@ struct LogAggregateArchiveItem: Identifiable, Equatable, Sendable {
                 )]
             }
         )
-        periodStart = members.map(\.startAt).min() ?? layer.bakedAt
-        periodEnd = members.map(\.endAt).max() ?? layer.bakedAt
+        periodStart = members.lazy.map(\.startAt).min() ?? layer.bakedAt
+        periodEnd = members.lazy.map(\.endAt).max() ?? layer.bakedAt
     }
 
     var periodLabel: String {

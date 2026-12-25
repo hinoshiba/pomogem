@@ -286,6 +286,40 @@ struct LogAggregateArchive: Equatable, Sendable {
     /// `LogHistoryLoadPolicy.shownAggregateArchive`).
     let cacheStamp: AggregateProjectionCacheStamp?
 
+    /// Fold the period page and recent records together once for all legacy
+    /// layers. The period's visible copy wins if the two reads overlap.
+    func items(period: [LogSessionRecord], recent: [LogSessionRecord]) -> [LogAggregateArchiveItem] {
+        var items = roots
+        if !legacyLayers.isEmpty {
+            let records = period + recent
+            // Store the earliest visible position, including duplicate IDs
+            // within one read. Join small layers in display order by index.
+            var first = [UUID: Int](minimumCapacity: records.count)
+            for index in records.indices.reversed() {
+                first[records[index].id] = index
+            }
+            for layer in legacyLayers {
+                let members: [LogSessionRecord]
+                if layer.sessionIDs.count < first.count / 2 {
+                    members = layer.sessionIDs.compactMap { first[$0] }.sorted().map { records[$0] }
+                } else {
+                    // Limit the scan to the visible page for large imports.
+                    members = records.indices.compactMap { index in
+                        let record = records[index]
+                        guard layer.sessionIDs.contains(record.id), first[record.id] == index else { return nil }
+                        return record
+                    }
+                }
+                items.append(LogAggregateArchiveItem(legacy: layer, members: members))
+            }
+        }
+        items.sort { lhs, rhs in
+            if lhs.createdAt == rhs.createdAt { return lhs.id.uuidString > rhs.id.uuidString }
+            return lhs.createdAt > rhs.createdAt
+        }
+        return items
+    }
+
     static let empty = LogAggregateArchive(
         roots: [],
         legacyLayers: [],
