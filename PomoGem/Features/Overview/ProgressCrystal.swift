@@ -3238,6 +3238,30 @@ struct JarLifetimeCoreVessel: View {
     }
 }
 
+/// Keep the localized readout, including lower bounds, within the dial.
+/// Break before a numeric component only after a word. Thousands separators
+/// and the space between a number and its unit are part of the same line.
+enum JarLifetimeGaugeText {
+    static func lines(for label: String) -> [String] {
+        // Short readouts fit below the clock in the smallest 56 pt dock.
+        guard label.count > 5 else { return [label] }
+        var lines: [String] = []
+        var start = label.startIndex
+        var hasWord = false
+        for index in label.indices {
+            if label[index].isLetter {
+                hasWord = true
+            } else if hasWord, label[index].isNumber {
+                lines.append(label[start..<index].trimmingCharacters(in: .whitespaces))
+                start = index
+                hasWord = false
+            }
+        }
+        lines.append(String(label[start...]))
+        return lines
+    }
+}
+
 /// Flat, fixed instrumentation uses none of the facets, cut edges, bloom,
 /// or motion of the touchable gems. Its face remains quiet and legible while
 /// theme colours survive as small indexed marks around the time readout.
@@ -3293,18 +3317,27 @@ private struct JarLifetimeGauge: View {
                             y: -CGFloat(cos(angle.radians)) * tickRadius
                         )
                 }
-                VStack(spacing: 3) {
-                    Image(systemName: "clock")
-                        .font(.system(size: diameter * 0.13, weight: .medium))
-                        .foregroundStyle(JarLifetimeCoreBackdrop.orbitCopper.opacity(0.85))
-                    Text(label)
-                        .font(.system(size: diameter * 0.155, weight: .semibold, design: .rounded))
-                        .monospacedDigit()
-                        .foregroundStyle(.white.opacity(0.92))
-                        .lineLimit(1)
-                        .minimumScaleFactor(0.55)
+                let lines = JarLifetimeGaugeText.lines(for: label)
+                VStack(spacing: lines.count == 1 ? 3 : 1) {
+                    if lines.count < 3 {
+                        Image(systemName: "clock")
+                            .font(.system(size: diameter * 0.13, weight: .medium))
+                            .foregroundStyle(JarLifetimeCoreBackdrop.orbitCopper.opacity(0.85))
+                    }
+                    VStack(spacing: 0) {
+                        ForEach(lines.indices, id: \.self) { index in
+                            // The lower edge of the dial curves in toward the ticks.
+                            let lower = lines.count > 1 && index == lines.count - 1
+                            Text(lines[index])
+                                .lineLimit(1)
+                                .minimumScaleFactor(0.38)
+                                .frame(width: diameter * (lower ? 0.50 : 0.61))
+                        }
+                    }
+                    .font(.system(size: diameter * (lines.count == 1 ? 0.155 : 0.13), weight: .semibold, design: .rounded))
+                    .monospacedDigit()
+                    .foregroundStyle(.white.opacity(0.92))
                 }
-                .frame(width: diameter * 0.65)
             }
             .frame(width: diameter, height: diameter)
             .position(x: proxy.size.width / 2, y: proxy.size.height / 2)

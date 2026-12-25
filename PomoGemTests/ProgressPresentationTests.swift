@@ -1326,6 +1326,39 @@ final class ProgressPresentationTests: XCTestCase {
         XCTAssertNil(syncing.gaugeProgressFraction)
     }
 
+    func testLifetimeGaugeWrapsBetweenWholeUnitsAndPreservesLowerBounds() {
+        let samples: [(String, [String])] = [
+            ("25分", ["25分"]),
+            ("1時間", ["1時間"]),
+            ("4,169時間10分", ["4,169時間", "10分"]),
+            ("4,169時間10分以上", ["4,169時間", "10分以上"]),
+            ("1,000万粒以上", ["1,000万粒以上"]),
+            ("25 min", ["25 min"]),
+            ("4,169 hr 10 min", ["4,169 hr", "10 min"]),
+            ("at least 25 min", ["at least", "25 min"]),
+            ("at least 4,169 hr 10 min", ["at least", "4,169 hr", "10 min"]),
+            ("at least 1,234,567 hr 59 min", ["at least", "1,234,567 hr", "59 min"])
+        ]
+        for (label, expected) in samples {
+            XCTAssertEqual(JarLifetimeGaugeText.lines(for: label), expected, label)
+        }
+    }
+
+    func testLifetimeGaugeRetainsTheLastCreditedMinuteInBothShippingLanguages() throws {
+        for language in ["ja_JP", "en_US"] {
+            let locale = Locale(identifier: language)
+            for hours in [4, 125, 4_169, 105_123] {
+                for minute in [1, 10, 19, 59] {
+                    let label = DurationPresentation.minutesLabel(hours * 60 + minute, locale: locale)
+                    let lines = JarLifetimeGaugeText.lines(for: label)
+                    XCTAssertEqual(lines.joined().filter(\.isNumber), label.filter(\.isNumber))
+                    XCTAssertLessThanOrEqual(lines.count, 2)
+                    XCTAssertTrue(try XCTUnwrap(lines.last).contains(String(minute)), label)
+                }
+            }
+        }
+    }
+
     func testCompactLifetimeGaugeFindsClearGlassBesideASettledCentralGem() throws {
         let stage = CGSize(width: 335, height: 330)
         let core = JarHUDScrimPolicy.Body(center: CGPoint(x: 167.5, y: 199), radius: 35)
