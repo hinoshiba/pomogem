@@ -396,13 +396,20 @@ final class FortyYearPersistentColdLaunchUITests: XCTestCase {
 
         // Years of history never read as an empty list, before or after the
         // return from the background.
-        // The newest thirty sit below up to 80 aggregate rows (37 fast
-        // swipes on an iPhone 17 Pro simulator): allow about twice that.
+        // The last control follows up to 80 archive rows and 30 sessions.
+        // The system's fast preset can still stop inside the archive after
+        // 80 gestures. A longer fling can safely end at the bottom here.
         let pastHistory = secondColdLaunch.buttons["log.past-history"]
-        for _ in 0 ..< 80 where !isSafelyHittable(pastHistory, in: secondColdLaunch) {
-            secondColdLaunch.swipeUp(velocity: .fast)
+        // The final button has 30 pt of bottom padding. A home-button
+        // iPhone has no additional home-indicator inset to scroll into.
+        func reachedHistory() -> Bool {
+            isSafelyHittable(pastHistory, in: secondColdLaunch, bottomMargin: 30)
         }
-        XCTAssertTrue(isSafelyHittable(pastHistory, in: secondColdLaunch))
+        for _ in 0 ..< 80 {
+            if reachedHistory() { break }
+            secondColdLaunch.swipeUp(velocity: XCUIGestureVelocity(rawValue: 4_500))
+        }
+        XCTAssertTrue(reachedHistory())
         XCTAssertFalse(secondColdLaunch.staticTexts["一粒積むと、ここに記録が残ります。"].exists)
         XCTAssertTrue(
             secondColdLaunch.descendants(matching: .any).matching(
@@ -609,16 +616,17 @@ final class FortyYearPersistentColdLaunchUITests: XCTestCase {
 
     private func isSafelyHittable(
         _ element: XCUIElement,
-        in app: XCUIApplication
+        in app: XCUIApplication,
+        bottomMargin: CGFloat = 44
     ) -> Bool {
         guard element.exists, element.isHittable else { return false }
         let frame = element.frame
-        let visibleFrame = app.windows.firstMatch.frame.insetBy(dx: 0, dy: 44)
-        return !frame.isEmpty
+        let window = app.windows.firstMatch.frame
+        return !frame.isEmpty && window.contains(frame)
             && frame.minY.isFinite
             && frame.maxY.isFinite
-            && frame.minY >= visibleFrame.minY
-            && frame.maxY <= visibleFrame.maxY
+            && frame.minY >= window.minY + 44
+            && frame.maxY <= window.maxY - bottomMargin
     }
 
     private func waitForValue(
