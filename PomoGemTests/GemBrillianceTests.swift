@@ -1285,7 +1285,7 @@ final class GemBrillianceTests: XCTestCase {
     /// gives way a little before the progress markers disappear.
     func testShortStageKeepsTheOrbitMarkersByShrinkingTheStone() {
         let labelHeight = JarLifetimeCoreBackdrop.estimatedLabelHeight
-        let core = JarLifetimeCoreBackdrop.coreDiameter(jarWidth: 375 - Constants.Jar.horizontalMargin * 2, level: 1)
+        let core = JarLifetimeCoreBackdrop.coreDiameter(jarWidth: Constants.Jar.outerWidth(for: 375), level: 1)
         // About 94 pt of column above the labels at 3.75 kg, then about
         // 74 pt with two rows of gems resting under the labels.
         for budget: CGFloat in [94, 74] {

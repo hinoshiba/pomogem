@@ -779,7 +779,7 @@ final class JarScene: SKScene, SKPhysicsContactDelegate, ObservableObject {
     /// SwiftUI layers behind the scene use the same geometry, so light and
     /// labels line up with the physics walls.
     nonisolated static func outerJarRect(sceneSize size: CGSize) -> CGRect {
-        let jarWidth = max(size.width - Constants.Jar.horizontalMargin * 2, 1)
+        let jarWidth = Constants.Jar.outerWidth(for: size.width)
         let jarHeight = min(Constants.Jar.height, max(size.height, 1))
         return CGRect(
             x: (size.width - jarWidth) / 2,
