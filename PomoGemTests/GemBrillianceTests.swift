@@ -418,6 +418,65 @@ final class GemBrillianceTests: XCTestCase {
     }
 
     @MainActor
+    func testStationaryGlintReturnsToItsTiltBrightnessAfterTheFlare() throws {
+        let pebble = PebbleNode(descriptor: looseDescriptor(), reduceMotion: false)
+        let glint = try XCTUnwrap(pebble.childNode(withName: "//gem.glint"))
+        pebble.updatePresentationLighting(horizontal: 0.3)
+        let baseline = glint.alpha
+        let position = glint.position
+        for _ in 0..<3 {
+            pebble.updatePresentationLighting(horizontal: 0.3)
+            XCTAssertEqual(glint.alpha, baseline)
+            // An SKAction can advance between physics frames without moving
+            // the gem. Repeat both the hold and the final scale-one frame.
+            glint.setScale(PebbleNode.gemTwinkleScale)
+            pebble.updatePresentationLighting(horizontal: 0.3)
+            XCTAssertGreaterThan(glint.alpha, baseline)
+            let peak = glint.alpha
+            pebble.updatePresentationLighting(horizontal: 0.3)
+            XCTAssertEqual(glint.alpha, peak)
+            glint.setScale(1)
+            pebble.updatePresentationLighting(horizontal: 0.3)
+            XCTAssertEqual(glint.alpha, baseline)
+            XCTAssertEqual(glint.position, position)
+        }
+    }
+
+    @MainActor
+    func testUnchangedTiltIsReappliedWhenMotionOrEffectPreferencesChange() throws {
+        let pebble = PebbleNode(descriptor: aggregateDescriptor(level: 2), reduceMotion: false)
+        let glint = try XCTUnwrap(pebble.childNode(withName: "//gem.glint"))
+        let angle = try XCTUnwrap((-128...128).map { CGFloat($0) / 128 }.first { tilt in
+            pebble.updatePresentationLighting(horizontal: tilt)
+            return glint.alpha > 0.55
+        })
+        let lit = glint.alpha
+        pebble.settleGemTwinkle()
+        XCTAssertLessThan(glint.alpha, lit)
+        pebble.updatePresentationLighting(horizontal: angle)
+        XCTAssertEqual(glint.alpha, lit)
+        pebble.setEffectsIntensity(.subtle)
+        pebble.updatePresentationLighting(horizontal: angle)
+        XCTAssertLessThan(glint.alpha, lit)
+        pebble.setEffectsIntensity(.standard)
+        pebble.updatePresentationLighting(horizontal: angle)
+        XCTAssertEqual(glint.alpha, lit)
+        pebble.setReduceMotion(true)
+        pebble.updatePresentationLighting(horizontal: angle)
+        XCTAssertLessThan(glint.alpha, lit)
+        pebble.setReduceMotion(false)
+        pebble.updatePresentationLighting(horizontal: angle)
+        XCTAssertEqual(glint.alpha, lit)
+        let position = glint.position
+        pebble.updatePresentationLighting(horizontal: -angle + 0.01)
+        XCTAssertNotEqual(glint.position, position)
+        let rig = try XCTUnwrap(pebble.childNode(withName: "gem.lightRig"))
+        pebble.zRotation = 1.2
+        pebble.updatePresentationLighting(horizontal: -angle + 0.01)
+        XCTAssertEqual(rig.zRotation, -pebble.zRotation, accuracy: 0.0001)
+    }
+
+    @MainActor
     func testTwinkleFlareIsShortAndBounded() throws {
         let pebble = PebbleNode(descriptor: looseDescriptor(), reduceMotion: false)
         XCTAssertTrue(pebble.canGemTwinkle(at: 100))

@@ -767,6 +767,11 @@ final class PebbleNode: SKShapeNode {
     /// Light inside the jewel (shared additive sprite, tinted pale).
     private var gemInnerGlowNode: SKSpriteNode?
     private var gemInnerGlowBaseAlpha: CGFloat = 0
+    private struct LightingPose: Equatable {
+        let rotation: CGFloat
+        let horizontal: CGFloat
+    }
+    private var lastLightingPose: LightingPose?
     /// Screen-fixed light rig: contact shadow, key sheen, pavilion shade,
     /// rims and glints counter-rotate together so the light source stays put
     /// in the scene while the body rolls.
@@ -1150,19 +1155,25 @@ final class PebbleNode: SKShapeNode {
     /// rotates. Material marks and speckles still rotate with the physical body,
     /// so the result reads as an actual lit object instead of a spinning sticker.
     func updatePresentationLighting(horizontal: CGFloat) {
-        let cosine = cos(zRotation)
-        let sine = sin(zRotation)
+        let rotation = zRotation
+        let pose = LightingPose(rotation: rotation, horizontal: horizontal)
+        // Even a stationary stone can flare. Its action changes the glint
+        // scale between callbacks without moving the stone or its light rig.
+        if pose == lastLightingPose, !gemGlintNodes.contains(where: { $0.xScale > 1 }) { return }
+        lastLightingPose = pose
 
-        let worldOffset = CGPoint(
-            x: horizontal * localRadius * 0.12,
-            y: -localRadius * 0.63
-        )
-        for contactNode in [contactShadowNode, contactCausticNode].compactMap({ $0 }) {
-            contactNode.position = CGPoint(
+        let cosine = cos(rotation)
+        let sine = sin(rotation)
+        if contactShadowNode != nil || contactCausticNode != nil {
+            let worldOffset = CGPoint(x: horizontal * localRadius * 0.12, y: -localRadius * 0.63)
+            let position = CGPoint(
                 x: cosine * worldOffset.x + sine * worldOffset.y,
                 y: -sine * worldOffset.x + cosine * worldOffset.y
             )
-            contactNode.zRotation = -zRotation
+            contactShadowNode?.position = position
+            contactShadowNode?.zRotation = -rotation
+            contactCausticNode?.position = position
+            contactCausticNode?.zRotation = -rotation
         }
 
         if let dimensionalLightNode, gemLightRigNode == nil {
@@ -1171,14 +1182,14 @@ final class PebbleNode: SKShapeNode {
                 x: cosine * worldOffset.x + sine * worldOffset.y,
                 y: -sine * worldOffset.x + cosine * worldOffset.y
             )
-            dimensionalLightNode.zRotation = -zRotation
+            dimensionalLightNode.zRotation = -rotation
         }
 
         if let gemLightRigNode {
             // One transform keeps shadow, sheen, shade, rims and glints fixed
             // to the scene's key light. Tilt slides the highlights a little,
             // like turning a real stone under a lamp.
-            gemLightRigNode.zRotation = -zRotation
+            gemLightRigNode.zRotation = -rotation
             dimensionalLightNode?.position = CGPoint(x: horizontal * localRadius * 0.07, y: 0)
             // A moonstone's sheen floats against the tilt; its highlight
             // follows the light like the key sheen.
@@ -1203,6 +1214,8 @@ final class PebbleNode: SKShapeNode {
                     : 0
                 let tiltBoost = window * window * (3 - 2 * window)
                 let twinkleBoost = max(0, glint.xScale - 1) / (Self.gemTwinkleScale - 1)
+                // Force one last update when the flare returns to scale 1.
+                if twinkleBoost > 0 { lastLightingPose = nil }
                 glint.alpha = min(1, glintRestAlpha(index: index) + tiltBoost * 0.55 + twinkleBoost * 0.85)
                 let rest = gemGlintRestPositions[index]
                 glint.position = CGPoint(x: rest.x + horizontal * localRadius * 0.12, y: rest.y)
@@ -1215,11 +1228,11 @@ final class PebbleNode: SKShapeNode {
         // below the table (screen-fixed offset) so the brightest facets stay
         // visible.
         placeAggregateTag()
-        achievementMarkNode?.zRotation = -zRotation
+        achievementMarkNode?.zRotation = -rotation
         if let count = obstacleCountNode {
             // Engraved on the rock's lower face, upright in screen space.
             let offset = CGPoint(x: 0, y: -localRadius * ScreenTimeObstacleAppearance.countDrop)
-            count.zRotation = -zRotation
+            count.zRotation = -rotation
             count.position = CGPoint(
                 x: cosine * offset.x + sine * offset.y,
                 y: -sine * offset.x + cosine * offset.y
@@ -1964,6 +1977,8 @@ final class PebbleNode: SKShapeNode {
     /// on Reduce Motion, before the idle pause freezes the scene, and before
     /// a snapshot, so a frozen frame never keeps a half-lit star.
     func settleGemTwinkle() {
+        // This also resets alpha when effects or Reduce Motion change.
+        lastLightingPose = nil
         for (index, glint) in gemGlintNodes.enumerated() {
             glint.removeAction(forKey: Self.gemTwinkleKey)
             glint.setScale(1)
