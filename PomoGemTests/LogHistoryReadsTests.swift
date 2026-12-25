@@ -654,6 +654,41 @@ final class LogHistoryReadsTests: XCTestCase {
         ) != nil)
     }
 
+    func testAchievementRevisionsRequireTheCurrentStoredEpochEvenBeforeTheViewRefreshes() throws {
+        let container = try makeContainer()
+        let context = container.mainContext
+        let id = UUID()
+        let first = UUID()
+        let second = UUID()
+        let original = AchievementStone(id: id, kind: .examPass)
+        let inFirst = AchievementStone(id: id, kind: .examPass, dataEpochID: first)
+        let inSecond = AchievementStone(id: id, kind: .examPass, dataEpochID: second, deletedAt: .now)
+        [original, inFirst, inSecond].forEach(context.insert)
+        try context.save()
+
+        func targets(_ epochID: UUID?) throws -> [UUID] {
+            try LogHistoryLoadPolicy.achievementRevisionRows(
+                context: context, for: id, epochID: epochID
+            ).map(\.syncRecordID)
+        }
+
+        XCTAssertEqual(try targets(nil), [original.syncRecordID])
+        XCTAssertTrue(try targets(first).isEmpty)
+
+        context.insert(ActivityResetMarker(epochID: first, sequence: 1, resetAt: .now, writerDeviceID: "test"))
+        try context.save()
+        XCTAssertTrue(try targets(nil).isEmpty)
+        XCTAssertEqual(try targets(first), [inFirst.syncRecordID])
+        XCTAssertTrue(try targets(second).isEmpty)
+
+        context.insert(ActivityResetMarker(epochID: second, sequence: 2, resetAt: .now, writerDeviceID: "test"))
+        try context.save()
+        XCTAssertTrue(try targets(nil).isEmpty)
+        XCTAssertTrue(try targets(first).isEmpty)
+        // A current tombstone still has to be available for undo.
+        XCTAssertEqual(try targets(second), [inSecond.syncRecordID])
+    }
+
     /// Lifetime-sized reads block the main thread. 記録 itself may read only
     /// its milestones; every session and aggregate page goes through
     /// AccumulationTimelineLoader.

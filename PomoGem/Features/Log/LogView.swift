@@ -1024,6 +1024,25 @@ enum LogHistoryLoadPolicy {
         case months
     }
 
+    @MainActor
+    static func achievementRevisionRows(
+        context: ModelContext,
+        for id: UUID,
+        epochID: UUID?
+    ) throws -> [AchievementStone] {
+        // A presented editor or an undo action can outlive the view that
+        // opened it. Check the store again, even before @Query has refreshed.
+        guard try ActivityResetStore.latestEpochID(context: context) == epochID else { return [] }
+        let rows = try context.fetch(BoundedHistoryPolicy.achievementRevisionDescriptor(
+            id: id,
+            epochID: epochID
+        ))
+        guard rows.count <= AchievementStonePolicy.maximumPhysicalRowsPerLogicalStone else {
+            throw AchievementMutationError.replicaSetOverflow
+        }
+        return rows
+    }
+
     static func isVisible(_ scenePhase: ScenePhase) -> Bool {
         scenePhase != .background
     }
@@ -1173,12 +1192,34 @@ struct LogView: View {
         }
     }
 
+    @Query private var activityResetMarkers: [ActivityResetMarker]
+    @State private var period: Period = .week
+    @State private var readQueue = LogReadQueue()
+
+    init() {
+        _activityResetMarkers = Query(BoundedHistoryPolicy.latestResetMarkerDescriptor())
+    }
+
+    var body: some View {
+        let epochID = ActivityResetPolicy.currentEpochID(from: activityResetMarkers.map(\.policySnapshot))
+        // Keep the picker and the serial reader across resets, but retire all
+        // pages, presented sheets and undo state with the history they describe.
+        LogEpochView(currentEpochID: epochID, period: $period, readQueue: readQueue)
+            .id(epochID)
+    }
+}
+
+private struct LogEpochView: View {
+    typealias Period = LogView.Period
+    let currentEpochID: UUID?
+    @Binding private var period: Period
+    private let readQueue: LogReadQueue
+
     @Environment(\.modelContext) private var modelContext
     @Environment(\.scenePhase) private var scenePhase
     @Environment(\.isCloudOfflineSession) private var isCloudOfflineSession
     @Environment(\.aggregateProjectionPresentation)
     private var aggregateProjectionPresentation
-    @Query private var activityResetMarkers: [ActivityResetMarker]
     /// Live theme rows only; tombstones never count toward the row bound.
     @Query(sort: \Subject.sortOrder) private var storedSubjects: [Subject]
     /// Observed so a deletion delivered as a new physical row refreshes the
@@ -1188,7 +1229,6 @@ struct LogView: View {
 #if DEBUG
     @Environment(AppRouter.self) private var router
 #endif
-    @State private var period: Period = .week
     @State private var historyDate = Date.now
     @State private var selectedWrappedMonth: WrappedMonth?
     /// Nil until the first page arrives, so the first frames show
@@ -1208,33 +1248,27 @@ struct LogView: View {
     @State private var achievementLoadFailed = false
     /// The `recentHistoryKey` the milestones were last read for.
     @State private var achievementLoadKey: String?
-    /// 記録's reads of the lifetime history take turns (see LogReadQueue).
-    @State private var readQueue = LogReadQueue()
     @State private var mutationError: String?
     @State private var selectedAchievement: AchievementEditSelection?
     @State private var selectedDay: HistoryDaySelection?
     @State private var showsPastHistory = false
     @State private var pendingAchievementUndo: AchievementStoneRevisionSnapshot?
 
-    init() {
+    init(currentEpochID: UUID?, period: Binding<Period>, readQueue: LogReadQueue) {
+        self.currentEpochID = currentEpochID
+        _period = period
+        self.readQueue = readQueue
         _storedSubjects = Query(SubjectSyncPolicy.liveRowsDescriptor(sortBy: [
             SortDescriptor(\Subject.sortOrder),
             SortDescriptor(\Subject.syncRecordID)
         ]))
         _storedSubjectTombstones = Query(SubjectSyncPolicy.tombstoneRowsDescriptor())
-        _activityResetMarkers = Query(BoundedHistoryPolicy.latestResetMarkerDescriptor())
     }
 
-    private var resetSnapshots: [ActivityResetSnapshot] {
-        activityResetMarkers.map(\.policySnapshot)
-    }
     private var subjects: [Subject] {
         SubjectSyncPolicy.presentationSubjects(
             live: storedSubjects, tombstones: storedSubjectTombstones, context: modelContext
         )
-    }
-    private var currentEpochID: UUID? {
-        ActivityResetPolicy.currentEpochID(from: resetSnapshots)
     }
 
     /// Picking a period also forgets that the previous pick was slow, in the
@@ -2279,7 +2313,9 @@ struct LogView: View {
         draft: AchievementEditDraft
     ) -> String? {
         do {
-            let values = try achievementRevisionRows(for: selection.id, epochID: selection.dataEpochID)
+            let values = try LogHistoryLoadPolicy.achievementRevisionRows(
+                context: modelContext, for: selection.id, epochID: selection.dataEpochID
+            )
             guard let canonical = AchievementStonePolicy.canonicalStone(from: values),
                   canonical.deletedAt == nil else {
                 loadAchievements()
@@ -2325,7 +2361,9 @@ struct LogView: View {
         selection: AchievementEditSelection
     ) -> String? {
         do {
-            let values = try achievementRevisionRows(for: selection.id, epochID: selection.dataEpochID)
+            let values = try LogHistoryLoadPolicy.achievementRevisionRows(
+                context: modelContext, for: selection.id, epochID: selection.dataEpochID
+            )
             guard let canonical = AchievementStonePolicy.canonicalStone(from: values) else {
                 return String(localized: "この記念石は見つかりませんでした。", table: "Log")
             }
@@ -2353,7 +2391,8 @@ struct LogView: View {
         _ snapshot: AchievementStoneRevisionSnapshot
     ) {
         do {
-            let values = try achievementRevisionRows(
+            let values = try LogHistoryLoadPolicy.achievementRevisionRows(
+                context: modelContext,
                 for: snapshot.id,
                 epochID: snapshot.dataEpochID
             )
@@ -2385,21 +2424,6 @@ struct LogView: View {
             loadAchievements()
             mutationError = String(localized: "削除した記念石を元に戻せませんでした。通信状態を確認して、もう一度お試しください。", table: "Log")
         }
-    }
-
-    @MainActor
-    private func achievementRevisionRows(
-        for id: UUID,
-        epochID: UUID?
-    ) throws -> [AchievementStone] {
-        let rows = try modelContext.fetch(BoundedHistoryPolicy.achievementRevisionDescriptor(
-            id: id,
-            epochID: epochID
-        ))
-        guard rows.count <= AchievementStonePolicy.maximumPhysicalRowsPerLogicalStone else {
-            throw AchievementMutationError.replicaSetOverflow
-        }
-        return rows
     }
 
     private func achievementArchiveDescription(count: Int) -> String {
