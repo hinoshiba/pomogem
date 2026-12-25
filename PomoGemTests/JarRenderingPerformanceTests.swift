@@ -74,6 +74,67 @@ final class JarRenderingPerformanceTests: XCTestCase {
         }
     }
 
+    @MainActor
+    func testAReadyDropWaitsForTheTenthLandingBeforeFusion() throws {
+        let scene = makeScene()
+        var now = 100.0
+        scene.interactionClock = { now }
+        let loose = (1...11).map { looseDescriptor(index: $0) }
+        var requests: [JarAggregateRequest] = []
+        scene.onAggregateRequested = { requests.append($0) }
+        scene.restore(pebbles: Array(loose.prefix(9)))
+        scene.drop(Array(loose.suffix(2)))
+        scene.update(0)
+        now += 1
+        for frame in 1...60 {
+            scene.update(Double(frame) / 60)
+        }
+        XCTAssertTrue(requests.isEmpty)
+        XCTAssertEqual(scene.physicalPebbleCount, 10)
+        XCTAssertEqual(scene.queuedDropCount, 1)
+
+        let tenth = try XCTUnwrap(pebbles(in: scene).first { $0.descriptor.id == loose[9].id })
+        XCTAssertFalse(tenth.hasLanded)
+        tenth.markLanded()
+        scene.update(1.1)
+        XCTAssertEqual(requests.map(\.pebbleIDs), [loose.prefix(10).map(\.id)])
+        XCTAssertEqual(scene.queuedDropCount, 0)
+        XCTAssertEqual(scene.physicalPebbleCount, 2)
+        XCTAssertEqual(scene.representedPebbleCount, 11)
+        XCTAssertTrue(pebbles(in: scene).contains { $0.descriptor.id == loose[10].id })
+    }
+
+    @MainActor
+    func testSynchronousFusionMayReplaceTheChamberBeforeAQueuedDrop() throws {
+        let scene = makeScene()
+        scene.interactionClock = { 100 }
+        let initial = (1...10).map { looseDescriptor(index: $0) }
+        let replacement = (11...20).map { looseDescriptor(index: $0) }
+        let next = looseDescriptor(index: 21)
+        var requests: [JarAggregateRequest] = []
+        scene.onAggregateRequested = { [weak scene] request in
+            requests.append(request)
+            if requests.count == 1 {
+                scene?.restore(pebbles: replacement.reversed())
+                scene?.drop(next)
+            }
+        }
+        scene.restore(pebbles: initial)
+        scene.update(0)
+        XCTAssertEqual(requests.map(\.pebbleIDs), [initial.map(\.id), replacement.map(\.id)])
+        XCTAssertEqual(scene.queuedDropCount, 1)
+        XCTAssertEqual(scene.physicalPebbleCount, 1)
+        XCTAssertEqual(scene.physicalAggregateCount, 1)
+        XCTAssertEqual(scene.representedPebbleCount, 10)
+        scene.update(0.1)
+        XCTAssertEqual(scene.queuedDropCount, 0)
+        XCTAssertEqual(scene.physicalPebbleCount, 2)
+        XCTAssertTrue(pebbles(in: scene).contains { $0.descriptor.id == next.id })
+        let revision = scene.physicalContentRevision
+        scene.update(0.2)
+        XCTAssertEqual(scene.physicalContentRevision, revision)
+    }
+
     // MARK: Per-frame lighting pass
 
     @MainActor
