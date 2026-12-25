@@ -6,6 +6,9 @@ Target: PomoGem 1.0 (5) / Apple ID `6809139517` / `com.hinoshiba.pomogem`
 これは出荷判断のための技術・運用・license監査であり、法律意見ではありません。`Blocker`が1件でも
 残る場合はarchiveを配布候補として扱わず、App Storeへuploadしません。
 
+この監査は当時の候補に対する記録です。現在の公開状況と手順は
+[公開リポジトリの運用](OSS_PUBLISHING.md)を参照してください。
+
 ## Executive decision
 
 現時点の判定は **NO-GO** です。PomoGemは新Bundle ID、新App Store record、新IAP、新CloudKit
@@ -50,7 +53,7 @@ version 1.0のUI、起動、shipping schema、entitlementから除外します�
 | High | rare reward試作をReleaseへ再混入させる回帰 | sourceには将来検討用CAS ledgerとrare modelが残るが、`RareRewardReleasePolicy.isEnabled == false`、shipping schemaは7+4、operations entitlementなし、Root drainerなし、Focusは通常粒を直接保存 | Release archiveでoperations entitlement／container ID、random-reward UI、pending writerがないことをstatic／UI testで確認。将来有効化時はaccount binding、raw data access、2台CAS、age ratingを新規review |
 | High | 実験中のdirect CloudKit一括削除はaccount切替と複数workerで安全に直列化できていない | journal／receiptはApple Accountに未binding。複数端末が同じpending fenceを実行すると、commit後の新規zoneを遅いworkerが削除し得る。offline端末は遠隔消去不能 | `CompleteDataDeletionReleasePolicy.isEnabled == false`として1.0のUIとlaunch pathから除外。将来はaccount binding、single-owner lease、全cloud rowのgeneration quarantineを設計・実機検証してから有効化 |
 | High | 保存先ごとのcopy／delete説明が利用者期待またはApple reviewと合わない | JSON exportは選択した保存先で端末から利用できる全11 shipping modelを含むが再import不可。app内resetは論理世代切替で物理削除ではない。local-onlyはapp削除で消え、cloud物理削除はAppleのiCloudストレージ管理へ案内 | Review Notes、Privacy、Settings、Supportを同一表現にし、両modeでexport、local app削除、cloud system管理導線を確認。Apple Reviewがapp内deleteを要求した場合は、安全設計を完了するまでupload／submissionを止める |
-| High | repositoryの改名後に公開sourceやPagesの導線が切れる | 予定公開先は`hinoshiba/PomoGem`。現repositoryはprivateで、ユーザーが最後に改名する。Pagesは不変のrepository IDでguardし、公開Webはsource linkを掲載しているが、repositoryの公開まではアクセス権が必要。DNS／HTTPSの最終照合は別途必要 | 最終commitのsecret／rights監査後、new URLから匿名でsourceを読めること、Pagesと各policy URLが直接HTTPS 200であることを確認する |
+| High | repositoryの改名後に公開sourceやPagesの導線が切れる | 予定公開先は`hinoshiba/PomoGem`。監査当時は非公開で、改名を予定していた。Pagesは不変のrepository IDでguardし、公開Webはsource linkを掲載しているが、repositoryの公開まではアクセス権が必要。DNS／HTTPSの最終照合は別途必要 | 最終commitのsecret／rights監査後、new URLから匿名でsourceを読めること、Pagesと各policy URLが直接HTTPS 200であることを確認する |
 | High | pre-Git source・asset・AI reference inputの権利帰属が技術監査だけでは確定しない | Git履歴は初回OSS commitから。asset台帳はあるがowner sign-offと正式商標調査は別途必要 | 権利者が書面確認し、不明素材を除去／置換。名称は公式商標DBと必要に応じ専門家でclearance |
 | High | MIT sourceとrights-reserved brand assetsの境界をforkが誤認する | code／通常文書はMIT、fontはOFL、icon／background／store imageは`ASSET_LICENSES.md`で除外。全体はOSI準拠OSSではない | README、LICENSE、asset台帳、trademark policyをrelease tagで一致させ、「source code is MIT／repository is mixed-license」と明示。全体OSSを望むならassetを再licenseまたは置換 |
 | High | App Privacy回答と実運用が乖離するとpolicy違反になる | appはanalytics／ads／developer serverなし。同期元dataは利用者のprivate CloudKit database、瓶projectionは端末内で、Data Not Collectedは「運営者がprivate dataを取得・閲覧・保持しない」運用付きの候補に留める。一方、任意support mailとWeb hosting logは運用側で処理され得る | production binaryのdependency／network／manifest／entitlement、Apple teamの実accessとcontainer運用を再監査し、support mailの利用目的・保持・削除手順をprivacy policyどおり運用。optional disclosure条件を満たさなければEmail Address等を申告 |

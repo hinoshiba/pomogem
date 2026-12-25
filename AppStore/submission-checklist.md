@@ -228,7 +228,7 @@ build 7の合格・upload・提出の証拠には使いません。現行状態�
 [release-record-1.0-5.md](release-record-1.0-5.md)を参照します。
 iCloudの端末間同期と関連するアカウント境界の実機再検証は、ユーザーの明示指定で今回は省略。
 以下の未チェック項目を合格とみなすことはありません。OSS公開、追加実機QA、運用確認の項目も含まれ、
-リポジトリは引き続き非公開、改名はユーザーが後で行います。
+この記録時点のリポジトリは非公開でした。現在の[公開状況](../Docs/OSS_PUBLISHING.md)とは区別します。
 HTTPS証明書の是正もユーザーが担当し、その完了を待たず提出する明示指示に従い、同日19:07 JSTに審査送信しました。
 
 ## 検証項目と未実施の追加確認
@@ -377,7 +377,7 @@ HTTPS証明書の是正もユーザーが担当し、その完了を待たず提
   画像rights-reservedのmixed-licenseとして公開するか、除外assetを再license／置換して全体OSS化する
 - [ ] 選択したlicense境界を`LICENSE`、`ASSET_LICENSES.md`、`TRADEMARKS.md`、README、release tagで一致させ、
   rights／商標／AI reference inputのowner sign-offを記録
-- [ ] Public化前に全Git historyのsecret／個人情報／署名資材を再監査し、Public化後に匿名access、branch
+- [ ] 全Git historyのsecret／個人情報／署名資材を再監査し、公開リポジトリでの匿名access、branch
   protection、required checks、secret scanning、private vulnerability reportingを確認。2026-09-06に
   owner指定の公開メールへ全履歴を統一。履歴・公開メールの検証記録は`Docs/OSS_PUBLISHING.md`を参照
 - [ ] `./Scripts/check-oss-readiness.sh --release`、site validation、build、test、analyzeが成功

@@ -1,25 +1,23 @@
-# 初回OSS公開手順
+# 公開リポジトリの運用と初回公開の記録
 
-更新日: 2026-09-06
+[現在のリポジトリ](https://github.com/hinoshiba/pomogem)は公開されています。
+署名情報、資格情報、個人データはチェックアウトの外で管理してください。
+公開前にステージした差分、コミットの作者・コミッター、PR本文、ログと成果物を確認します。
+`AppStore/configuration.yml` の `oss_publication.repository_visibility` は `public` です。
+PagesはリポジトリIDで公開先を制限します。
 
-## 現在の監査結果
+## 初回監査の記録（2026-09-06）
 
 公開対象のsource/configから、秘密鍵、API token、`.p12`、`.p8`、provisioning profile、署名identityは
 見つかっていません。projectのbuild設定には実Team selectorを置かず、Archive検証helperにだけ期待する
 Team IDを固定しています。Team ID、CloudKit container、bundle ID、IAP product IDは署名済みappや
 Store listingから確認できる公開識別子で、credentialではありません。
 
-初回公開前のbuild artifact退避とGit初期化の実施履歴は
-`Docs/LEGACY_RELEASE_PROVENANCE.md`に保持します。現在の公開対象は既存履歴を保持して
-`git@github.com:hinoshiba/PomoGem.git`へ名称変更するrepositoryです。改名のためにGitを再初期化したり、
-既存履歴を捨てたりしません。push前に到達可能な全blobとauthor／committer metadataを再監査します。
-将来別のhistoryを移植する場合も全blobを別途scanします。
+初回公開前の生成物の退避とGit初期化は [当時の記録](LEGACY_RELEASE_PROVENANCE.md) を参照してください。
+既存のリポジトリを再初期化したり、履歴を捨てたりしません。別の履歴を取り込む前には、
+対象の全ファイルとコミットの作者・コミッターも監査してください。
 
-現在のrepositoryはprivateです。既存originと名前を保持してcommit／CI／Pagesを進めます。
-製品ページにはGitHubリンクを掲載していますが、公開までアクセス権が必要です。
-公開を行う場合は匿名accessを確認し、`AppStore/configuration.yml`の
-`oss_publication.repository_visibility`を実態に合わせて更新します。
-Pagesの配信先は改名で変化しないrepository IDで制限します。
+## 公開用の連絡先とコミット
 
 公開するサポート連絡先は`support@hinoshiba.com`です。maintainerのcommit／annotated tagには
 公開承認済みの`kai.openclaw01@gmail.com`を使用できます。過去のcommitと公開監査記録に含まれる
@@ -41,13 +39,13 @@ PRでは現在のファイルと新規commitのidentityを検証し、履歴全�
 5. `git init -b main`を実行
 6. `git add .`ではなく、公開対象をallowlistでstageする
 
-公開対象は次のrootに限定します。
+現在の公開対象は次のルートに限定します。
 
 ```text
-.github/  AppStore/  Brand/  Docs/  Scripts/  Shared/
-PomoGem/  PomoGemTests/  PomoGemUITests/  PomoGemWidgets/
+.github/  AppStore/  Brand/  Docs/  Scripts/  Shared/  ci_scripts/
+PomoGem/  PomoGemTests/  PomoGemUITests/  PomoGemWidgets/  PomoGemScreenTimeMonitor/
 http_dists/  project.yml  PomoGem.xcodeproj/
-README.md  LICENSE  LICENSE-fonts.txt  PRIVACY.md
+README.md  AGENTS.md  LICENSE  LICENSE-fonts.txt  PRIVACY.md
 SECURITY.md  CONTRIBUTING.md  CODE_OF_CONDUCT.md
 TRADEMARKS.md  ASSET_LICENSES.md  THIRD_PARTY_NOTICES.md  .gitignore
 ```
@@ -62,8 +60,9 @@ TRADEMARKS.md  ASSET_LICENSES.md  THIRD_PARTY_NOTICES.md  .gitignore
 `--release`はApp Store提出用の追加gateです。App Store ID、screenshot、公開済みURL、解消済みの
 release blockerまで要求するため、初回OSS公開だけを目的にした未初期化folderでは使いません。
 
-本物のcredentialが一度でもcommitされた場合、単に次commitで消しても無効です。公開前にhistory
-から除去し、そのcredentialを失効・rotationします。
+資格情報の混入が疑われる場合は、公開の場に値やログを貼らず、[非公開の報告手順](../SECURITY.md)を使います。
+管理者は影響範囲を調べ、流出した資格情報の失効・再発行を優先します。履歴や公開成果物への対処は
+影響する利用者や共同作業者を確認してから判断します。
 
 ## GitHub repository設定
 

@@ -24,6 +24,9 @@ jobs:
           fetch-depth: 0
           persist-credentials: false
 
+      - name: Check Xcode Cloud verification policy
+        run: ./ci_scripts/test.sh
+
       - name: Install pinned XcodeGen
         shell: bash
         run: |
