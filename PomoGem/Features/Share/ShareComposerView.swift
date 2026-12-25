@@ -85,6 +85,7 @@ struct ShareComposerView: View {
     @State private var temporaryShareURL: URL?
     @State private var exportTask: Task<Void, Never>?
     @State private var activeExportID: UUID?
+    @State private var presentedExportID: UUID?
     @State private var photoSaveTask: Task<Void, Never>?
     @State private var activePhotoSaveID: UUID?
     @State private var storedSessions: [StudySession] = []
@@ -104,6 +105,9 @@ struct ShareComposerView: View {
     @State private var localMembershipProjectionIsComplete = true
     @State private var allSessionRowCount = 0
     @State private var dataLoadError: String?
+    // Carry the provenance of the rows themselves. An observer can
+    // advance before the next bounded read has populated the composer.
+    @State private var loadedExportContext: ShareExportContext?
     @State private var isLoadingData = true
     /// Bumped whenever the loaded records or their page flags change, which
     /// is the only time the cached selection must be rebuilt for them.
@@ -121,6 +125,9 @@ struct ShareComposerView: View {
 
     private var resetSnapshots: [ActivityResetSnapshot] {
         activityResetMarkers.map(\.policySnapshot)
+    }
+    private var activityEpochID: UUID? {
+        ActivityResetPolicy.currentEpochID(from: resetSnapshots)
     }
     private var resolvedPreferences: PrefsSyncPolicy.ResolvedState? {
         PrefsConsumerPolicy.resolvedState(
@@ -490,8 +497,13 @@ struct ShareComposerView: View {
             includeManual = value
             refreshJarSnapshot()
         }
+        .onChange(of: activityEpochID) { _, _ in
+            invalidateLoadedShareData()
+            revokeExports()
+            clearOutcomeAfterEdit()
+        }
         .onChange(of: aggregateProjectionPresentation) { _, presentation in
-            invalidateLoadedShareDataForProjectionTransition()
+            invalidateLoadedShareData()
             guard presentation.isCloudVerificationPending else {
                 refreshJarSnapshot()
                 return
@@ -500,13 +512,7 @@ struct ShareComposerView: View {
             // frames are rendering or while the system sheet is open. Revoke
             // that export immediately; a new export may still use the bounded
             // individual records explicitly labelled as device-confirmed.
-            cancelExport()
-            cancelPhotoSave()
-            showShareSheet = false
-            cleanUpTemporaryShareFile()
-            jarSnapshot = nil
-            jarMotion = nil
-            aggregateProjectionCacheStamp = nil
+            revokeExports()
             updateStatus(String(localized: "iCloudを再集計中です。確認済みの記録でカードを作り直してください。", table: "Share",
                                 comment: "Share composer status: iCloud totals started a recount, so the card must be made again from confirmed records"))
         }
@@ -525,7 +531,8 @@ struct ShareComposerView: View {
                     }
 #endif
                 },
-                completion: { completed, _, error in
+                completion: { [id = presentedExportID] completed, _, error in
+                    guard let id, presentedExportID == id else { return }
                     handleShareCompletion(completed: completed, error: error)
                 }
             )
@@ -930,6 +937,7 @@ struct ShareComposerView: View {
                     .foregroundStyle(PomoGemTheme.muted)
                 Spacer(minLength: 0)
                 Button {
+                    guard let context = loadedExportContext, canHandOff(context) else { return }
                     UIPasteboard.general.string = shareCaption
                     updateStatus(
                         activeHashtags.isEmpty
@@ -1459,7 +1467,7 @@ struct ShareComposerView: View {
     }
 
     private var loadKey: String {
-        let epoch = ActivityResetPolicy.currentEpochID(from: resetSnapshots)?.uuidString ?? "pre-reset"
+        let epoch = activityEpochID?.uuidString ?? "pre-reset"
         let scopeKey: String
         switch scope {
         case .all:
@@ -1482,6 +1490,7 @@ struct ShareComposerView: View {
     @MainActor
     private func loadBoundedShareData() {
         guard scenePhase == .active else { return }
+        loadedExportContext = nil
         isLoadingData = true
         dataLoadError = nil
         historyPageIsPartial = false
@@ -1500,7 +1509,7 @@ struct ShareComposerView: View {
         storedStrata = []
         aggregateProjectionCacheStamp = nil
 
-        let epochID = ActivityResetPolicy.currentEpochID(from: resetSnapshots)
+        let epochID = activityEpochID
         let verifiedProjectionStamp = aggregateProjectionPresentation
             .verifiedCacheStamp
         do {
@@ -1664,6 +1673,9 @@ struct ShareComposerView: View {
             acceptedAggregateRootIDs.subtract(membership.conflictedRootIDs)
             aggregateValidationIsIncomplete = aggregateValidationIsIncomplete
                 || !localMembershipProjectionIsComplete
+            loadedExportContext = ShareExportContext(
+                epochID: epochID, projection: aggregateProjectionPresentation
+            )
             shareRecordsGeneration &+= 1
             isLoadingData = false
             refreshJarSnapshot()
@@ -1678,17 +1690,42 @@ struct ShareComposerView: View {
             storedStrata = []
             shareRecordsGeneration &+= 1
             isLoadingData = false
-            dataLoadError = String(localized: "記録を安全な範囲で読み込めませんでした。もう一度この画面を開いてください。", table: "Share",
-                                   comment: "Share composer error: the records could not be loaded within the safe limits")
+            dataLoadError = Self.readFailure
         }
     }
 
     @MainActor
-    private func invalidateLoadedShareDataForProjectionTransition() {
+    private func revokeExports() {
+        cancelExport()
+        cancelPhotoSave()
+        presentedExportID = nil
+        showShareSheet = false
+        cleanUpTemporaryShareFile()
+        jarSnapshot = nil
+        jarMotion = nil
+    }
+
+    private static var readFailure: String {
+        String(localized: "記録を安全な範囲で読み込めませんでした。もう一度この画面を開いてください。", table: "Share",
+               comment: "Share composer error: the records could not be loaded within the safe limits")
+    }
+
+    @MainActor
+    private func canHandOff(_ context: ShareExportContext) -> Bool {
+        let accepted = context.allowsHandoff(in: aggregateProjectionPresentation) {
+            try ActivityResetStore.latestEpochID(context: modelContext)
+        }
+        if !accepted { updateStatus(Self.readFailure) }
+        return accepted
+    }
+
+    @MainActor
+    private func invalidateLoadedShareData() {
         // The transition callback runs synchronously before `.task(id:)`
         // starts the next bounded read. Clear the prior page now so neither a
         // pre-import aggregate nor its stale individual-membership decisions
         // can flash during a pending -> verified render.
+        loadedExportContext = nil
         isLoadingData = true
         dataLoadError = nil
         acceptedAggregateRootIDs = []
@@ -1798,7 +1835,8 @@ struct ShareComposerView: View {
     }
 
     @MainActor
-    private func captureExportSnapshot() -> ShareExportSnapshot {
+    private func captureExportSnapshot() -> ShareExportSnapshot? {
+        guard let context = loadedExportContext else { return nil }
         // The same resolved selection the preview shows, so the exported card,
         // its caption, and the on-screen card cannot disagree.
         let selection = selection
@@ -1845,10 +1883,7 @@ struct ShareComposerView: View {
             totalGrams: capturedGrams,
             hashtags: capturedHashtags,
             caption: caption,
-            projectionWasCloudUnverified:
-                aggregateProjectionPresentation.isCloudVerificationPending,
-            projectionCacheStamp:
-                aggregateProjectionPresentation.verifiedCacheStamp
+            context: context
         )
     }
 
@@ -1860,7 +1895,7 @@ struct ShareComposerView: View {
         }
         guard exportTask == nil else { return }
 
-        let snapshot = captureExportSnapshot()
+        guard let snapshot = captureExportSnapshot() else { return }
         isRendering = true
         shareCompleted = false
 #if DEBUG
@@ -1873,6 +1908,7 @@ struct ShareComposerView: View {
         }
 #endif
         cleanUpTemporaryShareFile()
+        presentedExportID = nil
         activeExportID = snapshot.id
         exportTask = Task { @MainActor in
             await renderAndShare(snapshot: snapshot)
@@ -1946,12 +1982,7 @@ struct ShareComposerView: View {
 
             try Task.checkCancellation()
             guard activeExportID == snapshot.id else { throw CancellationError() }
-            guard snapshot.projectionWasCloudUnverified
-                    || aggregateProjectionPresentation
-                        .acceptsVerifiedAggregateCache(
-                            snapshot.projectionCacheStamp
-                        )
-            else { throw CancellationError() }
+            guard canHandOff(snapshot.context) else { throw CancellationError() }
 
             // No suspension after this guard: the file lease, items, and sheet
             // presentation become visible atomically on the main actor.
@@ -1963,6 +1994,7 @@ struct ShareComposerView: View {
             }
 #endif
             producedURL = nil
+            presentedExportID = snapshot.id
             shareItems = preparedItems
             updateStatus(status)
             showShareSheet = true
@@ -2128,7 +2160,7 @@ struct ShareComposerView: View {
             return
         }
         guard photoSaveTask == nil else { return }
-        let snapshot = captureExportSnapshot()
+        guard let snapshot = captureExportSnapshot() else { return }
         // Show progress before any rendering: the cards used to render on the
         // main actor first, so the button froze and only then showed its
         // spinner (history-07).
@@ -2230,12 +2262,7 @@ struct ShareComposerView: View {
         // Revalidate at the last MainActor instruction before starting the
         // Photos mutation; a snapshot captured while already pending contains
         // only explicitly labelled, device-confirmed individual records.
-        guard snapshot.projectionWasCloudUnverified
-                || aggregateProjectionPresentation
-                    .acceptsVerifiedAggregateCache(
-                        snapshot.projectionCacheStamp
-                    )
-        else { return }
+        guard canHandOff(snapshot.context) else { return }
 
         do {
             try await PHPhotoLibrary.shared().performChanges {
@@ -2895,8 +2922,7 @@ private struct ShareExportSnapshot {
     let totalGrams: Int
     let hashtags: [String]
     let caption: String
-    let projectionWasCloudUnverified: Bool
-    let projectionCacheStamp: AggregateProjectionCacheStamp?
+    let context: ShareExportContext
 }
 
 /// Keeps the on-screen preview and the exported image on one canonical canvas.

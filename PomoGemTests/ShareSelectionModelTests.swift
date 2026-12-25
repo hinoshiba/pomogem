@@ -42,6 +42,51 @@ final class ShareSelectionModelTests: XCTestCase {
         super.tearDown()
     }
 
+    func testExportChecksTheLatestResetBeforeHandoffEvenBeforeTheQueryRefreshes() throws {
+        let legacy = ShareExportContext(epochID: nil, projection: .localVerified)
+        func permits(_ snapshot: ShareExportContext) -> Bool {
+            snapshot.allowsHandoff(in: .localVerified) {
+                try ActivityResetStore.latestEpochID(context: context)
+            }
+        }
+        XCTAssertTrue(permits(legacy))
+        XCTAssertFalse(legacy.allowsHandoff(in: .localVerified) {
+            throw CocoaError(.fileReadUnknown)
+        })
+
+        let first = ActivityResetMarker(sequence: 1, resetAt: .now, writerDeviceID: "a")
+        context.insert(first)
+        try context.save()
+        XCTAssertFalse(permits(legacy))
+        let current = ShareExportContext(epochID: first.epochID, projection: .localVerified)
+        XCTAssertTrue(permits(current))
+        context.insert(ActivityResetMarker(sequence: 0, resetAt: .now, writerDeviceID: "b"))
+        try context.save()
+        XCTAssertTrue(permits(current))
+        context.insert(ActivityResetMarker(sequence: 2, resetAt: .now, writerDeviceID: "b"))
+        try context.save()
+        XCTAssertFalse(permits(current))
+    }
+
+    func testExportKeepsDeviceConfirmedCardsOnlyWithinTheirVerificationGeneration() {
+        var cloud = AggregateProjectionPresentationContext.initial(for: .cloudKit)
+        let id = UUID()
+        let pending = ShareExportContext(epochID: id, projection: cloud)
+        XCTAssertTrue(pending.allowsHandoff(in: cloud) { id })
+        XCTAssertFalse(pending.allowsHandoff(in: cloud) { nil })
+        cloud.markVerified()
+        XCTAssertTrue(pending.allowsHandoff(in: cloud) { id })
+        let verified = ShareExportContext(epochID: id, projection: cloud)
+        XCTAssertTrue(verified.allowsHandoff(in: cloud) { id })
+        XCTAssertFalse(verified.allowsHandoff(in: .localVerified) { id })
+        cloud.invalidate()
+        XCTAssertFalse(verified.allowsHandoff(in: cloud) { id })
+        XCTAssertFalse(pending.allowsHandoff(in: cloud) { id })
+        cloud.markVerified()
+        XCTAssertFalse(verified.allowsHandoff(in: cloud) { id })
+        XCTAssertFalse(pending.allowsHandoff(in: cloud) { id })
+    }
+
     func testMeasuredOnlyCardLeavesOutSelfReportedFocusAndNamesTheExactAmount() throws {
         let now = Date.now
         let measured = (0..<3).map { index in

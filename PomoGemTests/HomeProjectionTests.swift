@@ -2293,6 +2293,37 @@ final class HomeProjectionTests: XCTestCase {
         }
     }
 
+    func testOverviewPageNeedsBothTheWinningResetAndCurrentVerification() throws {
+        typealias Key = AccumulationOverviewLoaderPolicy.PageKey
+        let first = ActivityResetSnapshot(
+            id: UUID(), epochID: UUID(), sequence: 1, resetAt: .now, writerDeviceID: "a"
+        )
+        let second = ActivityResetSnapshot(
+            id: UUID(), epochID: UUID(), sequence: 2, resetAt: .now, writerDeviceID: "b"
+        )
+        let legacy = try XCTUnwrap(Key(markers: [], presentation: .localVerified))
+        XCTAssertNil(legacy.epochID)
+        let local = try XCTUnwrap(Key(markers: [first], presentation: .localVerified))
+        XCTAssertEqual(local.epochID, first.epochID)
+        XCTAssertNotEqual(legacy, local)
+        XCTAssertNotEqual(local, Key(markers: [first, second], presentation: .localVerified))
+        XCTAssertEqual(
+            Key(markers: [second, first], presentation: .localVerified),
+            Key(markers: [second], presentation: .localVerified)
+        )
+
+        var cloud = AggregateProjectionPresentationContext.initial(for: .cloudKit)
+        XCTAssertNil(Key(markers: [], presentation: cloud))
+        cloud.markVerified()
+        let old = try XCTUnwrap(Key(markers: [first], presentation: cloud))
+        XCTAssertNotEqual(local, old)
+        XCTAssertNotEqual(old, Key(markers: [second], presentation: cloud))
+        cloud.invalidate()
+        XCTAssertNil(Key(markers: [first], presentation: cloud))
+        cloud.markVerified()
+        XCTAssertNotEqual(old, Key(markers: [first], presentation: cloud))
+    }
+
     func testOverviewWeeklyLoaderReadsPastTheOrdinaryHistoryPage() throws {
         let container = try makeContainer()
         let context = container.mainContext

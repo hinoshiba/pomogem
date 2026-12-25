@@ -1,6 +1,29 @@
 import Foundation
 import SwiftData
 
+/// Rendering can outlive both an activity reset and a change in aggregate
+/// verification. Re-read the winning reset marker at the last handoff, even
+/// when SwiftUI has not yet delivered the query change.
+struct ShareExportContext {
+    let epochID: UUID?
+    let projection: AggregateProjectionPresentationContext
+
+    func allowsHandoff(
+        in presentation: AggregateProjectionPresentationContext,
+        readEpochID: () throws -> UUID?
+    ) -> Bool {
+        guard presentation.acceptsCurrentGenerationCache(projection.currentCacheStamp),
+              projection.isCloudVerificationPending || presentation.allowsAggregateSummaries
+        else { return false }
+        do {
+            return try readEpochID() == epochID
+        } catch {
+            // A failed read cannot establish the legacy (no marker) case.
+            return false
+        }
+    }
+}
+
 /// Personal history resolves duplicate rows to a canonical value. Sharing
 /// needs the stronger guarantee that no physical copy has a private origin.
 /// Check loaded logical IDs only, without changing personal resolution rules.
