@@ -17,11 +17,11 @@ final class ScreenTimeStore {
     /// directory — every unit test — never reaches the real App Group.
     var directoryURL: URL? { directory }
 
-    func snapshot() throws -> ScreenTimeState { try withState(write: false) { $0 } }
+    func snapshot() throws -> ScreenTimeState { try withState { state, _ in (state, .none) } }
 
     @discardableResult
     func update<T>(_ operation: (inout ScreenTimeState) throws -> T) throws -> T {
-        try withState(write: true, operation)
+        try withState { state, _ in (try operation(&state), .required) }
     }
 
     func pendingLearningReceipts(limit: Int = 64) throws -> [ScreenTimeReceipt] {
@@ -36,11 +36,25 @@ final class ScreenTimeStore {
     /// an awarded callback apart from one its fences discarded.
     @discardableResult
     func record(runID: UUID, threshold: Int, now: Date = Date()) throws -> Bool {
-        try update { state in
-            let before = state.runs.first { $0.id == runID }?.highestThreshold
-            state.record(runID: runID, threshold: threshold, now: now)
-            let after = state.runs.first { $0.id == runID }?.highestThreshold
-            return after != nil && after != before
+        try withState { state, _ in
+            let outcome = state.record(runID: runID, threshold: threshold, now: now)
+            return (outcome == .recorded, outcome == .recorded ? .required : .none)
+        }
+    }
+
+    /// The extension checks ownership, records progress and counts the callback
+    /// in one locked read. A rebind between these steps could otherwise charge
+    /// diagnostics to the next ledger epoch. A late event must never create one.
+    func recordThreshold(
+        runID: UUID, registrationID: UUID?, threshold: Int, statusUnknown: Bool, now: Date
+    ) throws -> ScreenTimeCallbackCounters.ThresholdOutcome {
+        try withState { state, exists in
+            let outcome = state.record(
+                runID: runID, registrationID: registrationID, threshold: threshold, now: now
+            )
+            guard exists else { return (outcome, .none) }
+            state.countThresholdCallback(outcome, statusUnknown: statusUnknown, now: now)
+            return (outcome, outcome == .recorded ? .required : .diagnostic)
         }
     }
 
@@ -54,7 +68,11 @@ final class ScreenTimeStore {
     /// unavailability anyway.
     func countCallback(_ operation: (inout ScreenTimeState) -> Void) {
         guard ledgerExists else { return }
-        try? update { operation(&$0) }
+        try? withState { state, exists in
+            guard exists else { return ((), .none) }
+            operation(&state)
+            return ((), .diagnostic)
+        }
     }
 
     /// Whether a ledger is already on disk. Both readers that must not CREATE
@@ -76,7 +94,7 @@ final class ScreenTimeStore {
         }
         try withMonitoringLock {
             stoppingMonitoring()
-            try withState(write: true, discardingExisting: true) { _ in }
+            try withState(discardingExisting: true) { _, _ in ((), .required) }
         }
     }
 
@@ -114,7 +132,12 @@ final class ScreenTimeStore {
         }
     }
 
-    private func withState<T>(write: Bool, discardingExisting: Bool = false, _ operation: (inout ScreenTimeState) throws -> T) throws -> T {
+    private enum Write { case none, diagnostic, required }
+
+    private func withState<T>(
+        discardingExisting: Bool = false,
+        _ operation: (inout ScreenTimeState, Bool) throws -> (result: T, write: Write)
+    ) throws -> T {
         guard let directory else { throw ScreenTimeError.unavailable }
         try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
         // Exclude opaque Family Controls tokens and the ledger from cloud backups.
@@ -130,7 +153,8 @@ final class ScreenTimeStore {
         defer { flock(descriptor, LOCK_UN) }
         let url = directory.appendingPathComponent("ledger.json")
         var state: ScreenTimeState
-        if !discardingExisting, FileManager.default.fileExists(atPath: url.path) {
+        let exists = !discardingExisting && FileManager.default.fileExists(atPath: url.path)
+        if exists {
             do {
                 state = try JSONDecoder().decode(ScreenTimeState.self, from: Data(contentsOf: url))
                 guard state.isValid else { throw ScreenTimeError.corruptedState }
@@ -138,10 +162,17 @@ final class ScreenTimeStore {
         } else {
             state = ScreenTimeState()
         }
-        let result = try operation(&state)
-        if write {
-            guard state.isValid else { throw ScreenTimeError.corruptedState }
-            try JSONEncoder().encode(state).write(to: url, options: [.atomic, .completeFileProtectionUntilFirstUserAuthentication])
+        let (result, write) = try operation(&state, exists)
+        if write != .none {
+            do {
+                guard state.isValid else { throw ScreenTimeError.corruptedState }
+                try JSONEncoder().encode(state).write(
+                    to: url, options: [.atomic, .completeFileProtectionUntilFirstUserAuthentication]
+                )
+            } catch {
+                // Never turn a diagnostic-only write into an award or a retry.
+                if write == .required { throw error }
+            }
         }
         return result
     }

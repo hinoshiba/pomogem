@@ -171,6 +171,94 @@ final class ScreenTimeMonitoringTests: XCTestCase {
         XCTAssertFalse(state.isValid)
     }
 
+    func testValidationIncludesRetiredRunsAndChecksLanesIndependently() {
+        var state = makeState()
+        let first = state.runs[0]
+        var second = first
+        second.id = UUID()
+        second.lane = .distraction
+        state.runs.append(second)
+        XCTAssertTrue(state.isValid)
+
+        var retired = first
+        retired.active = false
+        state.runs.append(retired)
+        XCTAssertFalse(state.isValid, "A historical run cannot reuse an ID")
+        state.runs[2].id = UUID()
+        XCTAssertTrue(state.isValid)
+        state.runs[2].active = true
+        XCTAssertFalse(state.isValid, "Multiple learning runs must share their registration")
+        state.runs[2].lane = .distraction
+        XCTAssertFalse(state.isValid, "Only one active distraction run is allowed")
+        state.runs[2].active = false
+        state.runs[2].observedAt = first.dayEnd
+        XCTAssertFalse(state.isValid)
+        state.runs[2].observedAt = first.startedAt
+        XCTAssertTrue(state.isValid)
+        state.runs[2].highestThreshold = -1
+        XCTAssertFalse(state.isValid)
+    }
+
+    func testRejectedReceiptDoesNotCreateOrReplaceTheLedger() throws {
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let store = ScreenTimeStore(directory: directory)
+        let initial = makeState(lane: .distraction)
+        let runID = initial.runs[0].id
+        let now = start.addingTimeInterval(1_201)
+        XCTAssertFalse(try store.record(runID: runID, threshold: 1, now: now))
+        XCTAssertFalse(store.ledgerExists)
+        try store.update { $0 = initial }
+        XCTAssertTrue(try store.record(runID: runID, threshold: 1, now: now))
+        let file = directory.appendingPathComponent("ScreenTime/ledger.json")
+        let openFile = try FileHandle(forReadingFrom: file)
+        defer { try? openFile.close() }
+        func fileNumber() throws -> NSNumber {
+            let attributes = try FileManager.default.attributesOfItem(atPath: file.path)
+            return try XCTUnwrap(attributes[.systemFileNumber] as? NSNumber)
+        }
+        let saved = try fileNumber()
+        XCTAssertFalse(try store.record(runID: runID, threshold: 1, now: now))
+        XCTAssertEqual(try fileNumber(), saved)
+        XCTAssertFalse(try store.record(runID: UUID(), threshold: 2, now: now))
+        XCTAssertEqual(try fileNumber(), saved)
+        XCTAssertTrue(try store.record(runID: runID, threshold: 2, now: now))
+        XCTAssertEqual(try store.snapshot().negativeGemCount, 2)
+    }
+
+    func testConcurrentThresholdsCountEachDeliveryButAwardEachStepOnce() throws {
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let owner = UUID()
+        var initial = makeState()
+        initial.runs[0].registrationID = owner
+        let run = initial.runs[0].id
+        try ScreenTimeStore(directory: directory).update { $0 = initial }
+
+        let now = start.addingTimeInterval(7_201)
+        DispatchQueue.concurrentPerform(iterations: 4) { index in
+            let store = ScreenTimeStore(directory: directory)
+            let stale = index == 0
+            let registration = stale ? UUID() : owner
+            do {
+                for threshold in 1...12 {
+                    _ = try store.recordThreshold(runID: run, registrationID: registration,
+                                                  threshold: threshold, statusUnknown: stale, now: now)
+                }
+            } catch { XCTFail("Concurrent threshold failed: \(error)") }
+        }
+
+        let state = try ScreenTimeStore(directory: directory).snapshot()
+        let counters = try XCTUnwrap(state.callbackCounters)
+        XCTAssertEqual(counters.thresholds, 48)
+        XCTAssertEqual(counters.thresholdsRecorded, 12)
+        XCTAssertEqual(counters.thresholdsIgnoredByLedger, 24)
+        XCTAssertEqual(counters.thresholdsIgnoredByName, 12)
+        XCTAssertEqual(counters.statusUnknownAtCallback, 12)
+        XCTAssertEqual(state.runs[0].highestThreshold, 12)
+        XCTAssertEqual(Set(state.pendingLearningReceipts(limit: 64).map(\.id)).count, 12)
+    }
+
     func testAtomicLedgerSurvivesReopenAndConcurrentCallbacksWithoutLostIncrements() throws {
         let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         defer { try? FileManager.default.removeItem(at: directory) }
