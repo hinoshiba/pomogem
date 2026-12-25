@@ -6,6 +6,22 @@ enum AccumulationOverviewLoaderPolicy {
     static let weeklySessionPageLimit = 512
     static let achievementPageLimit = 120
 
+    /// Aggregate verification and activity resets advance independently.
+    /// A verified local page can legitimately have no reset marker.
+    struct PageKey: Hashable, Sendable {
+        let epochID: UUID?
+        let projectionStamp: AggregateProjectionCacheStamp
+
+        init?(
+            markers: [ActivityResetSnapshot],
+            presentation: AggregateProjectionPresentationContext
+        ) {
+            guard let stamp = presentation.verifiedCacheStamp else { return nil }
+            epochID = ActivityResetPolicy.currentEpochID(from: markers)
+            projectionStamp = stamp
+        }
+    }
+
     static func sessionPageDescriptor(
         currentEpochID: UUID?
     ) -> FetchDescriptor<StudySession> {
@@ -129,20 +145,20 @@ struct AccumulationOverviewLoader: View {
     let projectionPresentation: AggregateProjectionPresentationContext
     let initialClusterID: UUID?
 
+    private typealias PageKey = AccumulationOverviewLoaderPolicy.PageKey
+
     @Environment(\.modelContext) private var modelContext
     @State private var page: Page?
-    @State private var loadError: String?
+    @State private var loadError: (key: PageKey, message: String)?
 
     private var lifetimeIsCloudUnverified: Bool {
         projectionPresentation.isCloudVerificationPending
     }
 
     var body: some View {
+        let key = PageKey(markers: resetMarkers, presentation: projectionPresentation)
         Group {
-            if let page,
-               projectionPresentation.acceptsVerifiedAggregateCache(
-                   page.projectionCacheStamp
-               ) {
+            if let key, let page, page.key == key {
                 AccumulationOverviewView(
                     records: page.records,
                     // The whole page is lease-gated above. In particular,
@@ -157,11 +173,12 @@ struct AccumulationOverviewLoader: View {
                     lifetimeIsCloudUnverified: lifetimeIsCloudUnverified,
                     initialClusterID: initialClusterID
                 )
-            } else if let loadError {
+                .id(key)
+            } else if let key, let loadError, loadError.key == key {
                 ContentUnavailableView(
                     String(localized: "積み上がりを読み込めませんでした", table: "Overview"),
                     systemImage: "exclamationmark.triangle",
-                    description: Text(loadError)
+                    description: Text(loadError.message)
                 )
             } else if lifetimeIsCloudUnverified {
                 ContentUnavailableView(
@@ -180,17 +197,18 @@ struct AccumulationOverviewLoader: View {
                     .background(NightBackground())
             }
         }
-        .task(id: projectionPresentation) { loadPage() }
+        .task(id: key) { loadPage(for: key) }
     }
 
     @MainActor
-    private func loadPage() {
+    private func loadPage(for key: PageKey?) {
+        guard !Task.isCancelled else { return }
+        page = nil
         loadError = nil
-        let projectionCacheStamp = projectionPresentation.verifiedCacheStamp
+        // Never build a page that the presentation gate cannot display.
+        guard let key else { return }
         do {
-            let currentEpochID = ActivityResetPolicy.currentEpochID(
-                from: resetMarkers
-            )
+            let currentEpochID = key.epochID
             let recentPage = try BoundedHistoryPolicy.resolvedSessionPage(
                 context: modelContext,
                 epochID: currentEpochID,
@@ -210,19 +228,11 @@ struct AccumulationOverviewLoader: View {
                 }
                 return lhs.endAt > rhs.endAt
             }
-            let aggregates: [AggregatePebble]
-            if projectionCacheStamp == nil {
-                // A locally valid projection can become stale after another
-                // device edits a source row. Suppress every aggregate root
-                // until the current verification generation has drained.
-                aggregates = []
-            } else {
-                aggregates = try modelContext.fetch(
-                    AccumulationOverviewLoaderPolicy.aggregatePageDescriptor(
-                        currentEpochID: currentEpochID
-                    )
+            let aggregates = try modelContext.fetch(
+                AccumulationOverviewLoaderPolicy.aggregatePageDescriptor(
+                    currentEpochID: currentEpochID
                 )
-            }
+            )
             let acceptedAggregateIDs = try HomeProjectionPolicy
                 .acceptedRootSummaryIDs(
                     roots: aggregates,
@@ -306,10 +316,10 @@ struct AccumulationOverviewLoader: View {
                     displayedAchievementCount: achievements.count,
                     totalAchievementCountIsLowerBound: achievementCountIsLowerBound
                 ),
-                projectionCacheStamp: projectionCacheStamp
+                key: key
             )
         } catch {
-            loadError = error.localizedDescription
+            loadError = (key, error.localizedDescription)
         }
     }
 
@@ -318,6 +328,6 @@ struct AccumulationOverviewLoader: View {
         let clusters: [AccumulationClusterSummary]
         let milestones: [AccumulationMilestoneSummary]
         let scope: AccumulationOverviewPageScope
-        let projectionCacheStamp: AggregateProjectionCacheStamp?
+        let key: PageKey
     }
 }
