@@ -308,6 +308,42 @@ final class ScreenTimeMonitoringTests: XCTestCase {
         XCTAssertEqual(try store.snapshot().runs[0].highestThreshold, 1)
     }
 
+    func testOneCallbackSharesItsWaitAcrossRegistrationReceiptsAndDiagnostics() throws {
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let app = ScreenTimeStore(directory: directory)
+        try app.update { _ in }
+        let held = expectation(description: "Suspended during registration and a ledger update")
+        let finished = expectation(description: "Locks released")
+        let release = DispatchSemaphore(value: 0)
+        DispatchQueue.global().async {
+            defer { finished.fulfill() }
+            let holder = ScreenTimeStore(directory: directory)
+            try? holder.withMonitoringLock {
+                try holder.update { _ in
+                    held.fulfill()
+                    _ = release.wait(timeout: .now() + 5)
+                }
+            }
+        }
+        wait(for: [held], timeout: 5)
+        let began = ContinuousClock.now
+        let callback = app.forCallback(lockTimeout: 0.2)
+        for _ in 0..<5 {
+            callback.countCallback { _ in XCTFail("Must not count while locked") }
+            XCTAssertThrowsError(try callback.snapshot())
+            XCTAssertThrowsError(try callback.withMonitoringLock { XCTFail("Must not register while locked") })
+        }
+        let elapsed = began.duration(to: .now)
+        release.signal()
+        wait(for: [finished], timeout: 5)
+        XCTAssertGreaterThanOrEqual(elapsed, .milliseconds(195))
+        XCTAssertLessThan(elapsed, .seconds(2))
+        // Exhausting the budget forbids waiting, not useful work on a free lock.
+        XCTAssertNoThrow(try callback.withMonitoringLock { try callback.snapshot() })
+        XCTAssertNil(try app.snapshot().callbackCounters)
+    }
+
     /// The monitor extension shares the monitoring lock with an app that iOS can
     /// suspend while it holds it. An unbounded flock(LOCK_EX) there ends with the
     /// extension killed for running too long, so it must be able to give up.

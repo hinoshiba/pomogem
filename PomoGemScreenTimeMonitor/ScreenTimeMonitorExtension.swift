@@ -2,10 +2,13 @@ import DeviceActivity
 import Foundation
 
 final class ScreenTimeMonitorExtension: DeviceActivityMonitor {
-    /// The app can be suspended while it holds the monitoring lock. Give up
+    /// The app can be suspended while it holds either shared lock. Give up
     /// after this bound and let the next callback retry instead of being killed
     /// for blocking in flock.
     private static let monitoringLockTimeout: TimeInterval = 5
+    private let store = ScreenTimeStore()
+    private let center = DeviceActivityCenter()
+
     /// `forMonitorExtension` is what tells `ScreenTimeMonitoring` that a
     /// Family Controls status read HERE is not evidence about the user's
     /// authorization: this process is spawned on demand to deliver one
@@ -17,8 +20,11 @@ final class ScreenTimeMonitorExtension: DeviceActivityMonitor {
     /// linked into `PomoGemTests`: nothing here can be observed by a test, so
     /// the choice lives in `Shared/ScreenTimeMonitoring.swift`, where
     /// `testTheMonitorExtensionIsBuiltForTheExtensionHost` pins it.
-    private let monitoring = ScreenTimeMonitoring.forMonitorExtension(
-        store: ScreenTimeStore(), lockTimeout: monitoringLockTimeout)
+    private var monitoring: ScreenTimeMonitoring {
+        // Start a fresh deadline for each callback, even in a reused process.
+        ScreenTimeMonitoring.forMonitorExtension(
+            store: store, center: center, lockTimeout: Self.monitoringLockTimeout)
+    }
 
     override func intervalDidStart(for activity: DeviceActivityName) {
         super.intervalDidStart(for: activity)
@@ -62,6 +68,7 @@ final class ScreenTimeMonitorExtension: DeviceActivityMonitor {
     /// OS ever delivered it.
     private func handleFocusShield(_ activity: DeviceActivityName, phase: ScreenTimeCallbackCounters.IntervalPhase) {
         log(phase == .start ? "intervalDidStart" : "intervalDidEnd", activity)
+        let receipts = store.forCallback(lockTimeout: Self.monitoringLockTimeout)
         let now = Date()
         let cleared = FocusShieldEngine.live(lockTimeout: FocusShieldPolicy.extensionLockTimeout)
             .handleExtensionInterval(phase: phase, now: now)
@@ -69,7 +76,7 @@ final class ScreenTimeMonitorExtension: DeviceActivityMonitor {
             focus-shield interval phase=\(phase.rawValue, privacy: .public) \
             cleared=\(cleared ? 1 : 0, privacy: .public)
             """)
-        ScreenTimeStore().countCallback { $0.countIntervalCallback(kind: .other, phase: phase, now: now) }
+        receipts.countCallback { $0.countIntervalCallback(kind: .other, phase: phase, now: now) }
     }
 
     private func log(_ callback: String, _ activity: DeviceActivityName) {

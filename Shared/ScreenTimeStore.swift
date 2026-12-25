@@ -7,9 +7,23 @@ import Foundation
 final class ScreenTimeStore {
     static let appGroupID = "group.com.hinoshiba.pomogem"
     private let directory: URL?
+    private let callbackWait: LockWait?
 
     init(directory: URL? = FileManager.default.containerURL(forSecurityApplicationGroupIdentifier: appGroupID)) {
         self.directory = directory?.appendingPathComponent("ScreenTime", isDirectory: true)
+        callbackWait = nil
+    }
+
+    private init(directoryURL: URL?, wait: LockWait) {
+        directory = directoryURL
+        callbackWait = wait
+    }
+
+    /// One view per callback. Counting, registering and repairing must not
+    /// each restart the wait when the app is suspended with a lock held.
+    /// The app keeps its original, blocking store.
+    func forCallback(lockTimeout: TimeInterval) -> ScreenTimeStore {
+        ScreenTimeStore(directoryURL: directory, wait: LockWait(timeout: lockTimeout))
     }
 
     /// The ScreenTime folder itself. The focus shield keeps its own record
@@ -110,25 +124,45 @@ final class ScreenTimeStore {
         let descriptor = open(path, O_CREAT | O_RDWR, S_IRUSR | S_IWUSR)
         guard descriptor >= 0 else { throw ScreenTimeError.unavailable }
         defer { close(descriptor) }
-        try Self.lockExclusively(descriptor, timeout: timeout)
+        var limit = timeout
+        if let remaining = callbackWait?.remaining {
+            limit = min(remaining, timeout ?? remaining)
+        }
+        try Self.lockExclusively(descriptor, timeout: limit)
         defer { flock(descriptor, LOCK_UN) }
         return try operation()
     }
 
-    private static let monitoringLockPollInterval: TimeInterval = 0.05
+    private struct LockWait {
+        let started = ContinuousClock.now
+        let timeout: TimeInterval
+
+        var remaining: TimeInterval {
+            guard timeout.isFinite else { return 0 }
+            let elapsed = started.duration(to: .now).components
+            return max(0, timeout - Double(elapsed.seconds) - Double(elapsed.attoseconds) / 1e18)
+        }
+    }
 
     /// Shared with `FocusShieldRecordStore`, whose lock follows the same rule.
     static func lockExclusively(_ descriptor: Int32, timeout: TimeInterval?) throws {
         guard let timeout else {
-            guard flock(descriptor, LOCK_EX) == 0 else { throw ScreenTimeError.unavailable }
+            while flock(descriptor, LOCK_EX) != 0 {
+                guard errno == EINTR else { throw ScreenTimeError.unavailable }
+            }
             return
         }
-        let deadline = Date().addingTimeInterval(max(0, timeout))
-        while true {
-            if flock(descriptor, LOCK_EX | LOCK_NB) == 0 { return }
-            guard errno == EWOULDBLOCK else { throw ScreenTimeError.unavailable }
-            guard Date() < deadline else { throw ScreenTimeError.unavailable }
-            Thread.sleep(forTimeInterval: monitoringLockPollInterval)
+        // Always allow one immediate attempt. Short receipt writes normally
+        // finish within milliseconds. Back off on longer registration waits.
+        let wait = LockWait(timeout: timeout)
+        var delay: TimeInterval = 0.001
+        while flock(descriptor, LOCK_EX | LOCK_NB) != 0 {
+            guard errno == EWOULDBLOCK || errno == EINTR else { throw ScreenTimeError.unavailable }
+            let remaining = wait.remaining
+            guard remaining > 0 else { throw ScreenTimeError.unavailable }
+            Thread.sleep(forTimeInterval: min(delay, remaining))
+            guard wait.remaining > 0 else { throw ScreenTimeError.unavailable }
+            delay = min(delay * 2, 0.05)
         }
     }
 
@@ -149,7 +183,7 @@ final class ScreenTimeStore {
         let descriptor = open(lockPath, O_CREAT | O_RDWR, S_IRUSR | S_IWUSR)
         guard descriptor >= 0 else { throw ScreenTimeError.unavailable }
         defer { close(descriptor) }
-        guard flock(descriptor, LOCK_EX) == 0 else { throw ScreenTimeError.unavailable }
+        try Self.lockExclusively(descriptor, timeout: callbackWait?.remaining)
         defer { flock(descriptor, LOCK_UN) }
         let url = directory.appendingPathComponent("ledger.json")
         var state: ScreenTimeState
