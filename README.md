@@ -155,8 +155,9 @@ iCloudの置き換えと、受付済み・別端末の置き換えの復旧再�
 `http_dists/`はビルド不要の静的サイトです。Pagesの公開元をGitHub Actionsにすると、
 `main`へのサイト関連ファイルのpush時に公開前検査を行い、そのフォルダだけを自動配信します。
 必要に応じてActions画面から手動実行もできます。Pagesは公式repository IDで実行先を制限し、
-repositoryの改名前後で同じ配信先を使用します。GitHub repositoryは現在privateで、ユーザーによる改名と
-公開確認が残っています。WebにはソースへのGitHubリンクを掲載していますが、repositoryの公開まではアクセス権が必要です。
+リポジトリ名が変わっても同じ配信先を使用します。[ソースコード](https://github.com/hinoshiba/pomogem)は
+公開されています。公開PRには学習履歴や設定画面の個人情報を含めないでください。
+署名を伴うリリース手順とは別に、[Xcode Cloudでのビルド検証](ci_scripts/README.md)を用意しています。
 製品サイトは日本語・Englishを同じページで切り替え、案内とポリシーへアンカーで移動します。
 
 - 製品サイト: <https://pomogem.hinoshiba.com/>

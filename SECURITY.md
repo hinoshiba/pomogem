@@ -7,10 +7,12 @@
 ## 脆弱性を非公開で報告する
 
 脆弱性、プライバシー漏えい、認証情報の露出はpublic issueへ投稿しないでください。
-[GitHub Private Vulnerability Reporting](https://github.com/hinoshiba/PomoGem/security/advisories/new)
-を利用してください。repositoryの公開前、またはPrivate Vulnerability Reportingを利用できない
-場合は、`support@hinoshiba.com`へ、影響するversion、iOS、再現手順、想定影響を、実利用者
-データを含めずに連絡してください。通常の問い合わせはWebの
+GitHubのSecurity画面に「Report a vulnerability」が表示される場合は、そこから
+非公開で報告してください。表示されない場合は、次の窓口に連絡してください。
+
+`support@hinoshiba.com`へ、まず影響するアプリとiOSのバージョンを添えて、非公開の報告方法を
+お問い合わせください。合意した経路で、架空のデータを用いた再現手順と想定される影響を
+お知らせください。通常の問い合わせはWebの
 [サポート窓口](https://pomogem.hinoshiba.com/#support)も利用できます。
 
 秘密鍵、署名identity、certificate/private-key bundle、provisioning profile、App Store
