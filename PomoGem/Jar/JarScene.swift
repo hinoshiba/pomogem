@@ -3322,24 +3322,30 @@ final class JarScene: SKScene, SKPhysicsContactDelegate, ObservableObject {
         lastSceneUpdateTime = currentTime
         lastSceneUpdateUptime = uptime
         finishTimeAbsorptions(at: currentTime)
-        // Both decisions concern the chamber before any fusion or queued
-        // drop. A callback may change it, so keep this snapshot local.
-        let eligible = bakeEligiblePebbles
+        // Reuse this frame's live bodies only until a fusion, a scale
+        // change or a drop can call out and replace the chamber.
+        let bodies = livePebbles
+        let eligible = bodies.filter { $0.descriptor.participatesInBake }
         let capacity = StrataMath.capacityUnits(pebbleRadii: eligible.lazy.map { Double($0.localRadius) })
         if capacity >= Constants.Jar.aggregateCapacityUnits {
             isCapacityReliefActive = true
         } else if capacity <= Constants.Jar.postAggregateCapacityUnits {
             isCapacityReliefActive = false
         }
-        if !isBakeInProgress, needsAggregation(in: eligible) {
-            _ = beginBakeIfNeeded(force: false)
-        }
+        let needsFusion = !isBakeInProgress && needsAggregation(in: eligible)
+        var needsRefresh = needsFusion && beginBakeIfNeeded(force: false, in: eligible)
         hasRenderedFrame = true
         if appliesScheduledJarScale, let scheduled = scheduledJarScale {
             applyJarScale(scheduled, animated: true)
+            needsRefresh = true
         }
-        processDropQueue()
-        publishPhysicalContentChangeIfNeeded()
+        // A fusion waiting for a landing or a retry still owns the
+        // queue. Nothing can have landed since the check just above.
+        if let now = readyDropUptime(), needsRefresh || !needsFusion {
+            processReadyDrop(at: now, recheckFusion: needsRefresh)
+            needsRefresh = true
+        }
+        publishPhysicalContentChangeIfNeeded(in: needsRefresh ? nil : bodies)
         updateRareTwinkles()
         updateGemTwinkles(now: currentTime)
         if abs(currentTime - lastPileLightRefresh) >= 0.5 {
@@ -5092,16 +5098,19 @@ final class JarScene: SKScene, SKPhysicsContactDelegate, ObservableObject {
             : .normal
     }
 
-    private func processDropQueue() {
-        guard !isBakeInProgress, !dropQueue.isEmpty else { return }
+    private func readyDropUptime() -> TimeInterval? {
+        guard !isBakeInProgress, !dropQueue.isEmpty else { return nil }
         let now = interactionClock()
         guard dropQueue[0].readyUptime <= now,
-              now - lastSpawnUptime >= Constants.Jar.dropInterval else { return }
+              now - lastSpawnUptime >= Constants.Jar.dropInterval else { return nil }
+        return now
+    }
 
+    private func processReadyDrop(at now: TimeInterval, recheckFusion: Bool) {
         // Once the live chamber reaches capacity, preserve the rest of the
         // queue until the last spawned stone has landed and its reward beat is
         // visible. The following update frame can then bake safely.
-        if needsAggregation() {
+        if recheckFusion, needsAggregation() {
             _ = beginBakeIfNeeded(force: false)
             return
         }
@@ -5594,7 +5603,7 @@ final class JarScene: SKScene, SKPhysicsContactDelegate, ObservableObject {
     }
 
     @discardableResult
-    private func beginBakeIfNeeded(force: Bool) -> Bool {
+    private func beginBakeIfNeeded(force: Bool, in snapshot: [PebbleNode]? = nil) -> Bool {
         guard !isBakeInProgress else { return true }
         let persistenceHandler: (JarBakeRequest) -> Void
         if let onAggregateRequested {
@@ -5609,14 +5618,15 @@ final class JarScene: SKScene, SKPhysicsContactDelegate, ObservableObject {
         // Fusion is a study-history operation, not a consequence of a random
         // SpriteKit resting position. Stable chronology and UUID ordering make
         // the same ten sources fuse on every device and after every relaunch.
-        let pebbles = bakeEligiblePebbles.sorted {
+        let eligible = snapshot ?? bakeEligiblePebbles
+        guard eligible.allSatisfy(\.hasLanded) else { return false }
+        let pebbles = eligible.sorted {
             if $0.descriptor.createdAt == $1.descriptor.createdAt {
                 return $0.descriptor.id.uuidString < $1.descriptor.id.uuidString
             }
             return $0.descriptor.createdAt < $1.descriptor.createdAt
         }
-        guard pebbles.allSatisfy(\.hasLanded),
-              let selected = aggregationSelection(from: pebbles, force: force),
+        guard let selected = aggregationSelection(from: pebbles, force: force),
               let request = JarAggregateRequest(
             pebbles: selected.map(\.descriptor),
             innerWidth: interiorRect.width
@@ -7030,8 +7040,8 @@ final class JarScene: SKScene, SKPhysicsContactDelegate, ObservableObject {
     /// whether device motion runs). `physicalPebbleCount` itself remains
     /// computed from `livePebbles`, avoiding a second, potentially stale
     /// emptiness source.
-    private func publishPhysicalContentChangeIfNeeded(force: Bool = false) {
-        let bodies = livePebbles
+    private func publishPhysicalContentChangeIfNeeded(force: Bool = false, in snapshot: [PebbleNode]? = nil) {
+        let bodies = snapshot ?? livePebbles
         refreshEarlyEffortSpotlightsIfNeeded(in: bodies)
         let count = bodies.count
         let hasStudyGems = containsStudyGems(in: bodies)
