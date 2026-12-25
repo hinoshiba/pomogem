@@ -102,6 +102,57 @@ final class TimeFusionSceneTests: XCTestCase {
         assertProjection(scene, grams: 2_500)
     }
 
+    func testInterruptingPresentationCannotLeaveTheReceiptBesideItsProjection() throws {
+        for reduced in [false, true] {
+            let scene = makeScene()
+            scene.reduceMotion = reduced
+            let completion = gem(grams: 250)
+            var landings: [UUID] = []
+            scene.onLanding = { landings.append($0.pebble.id) }
+            scene.configureTimeFusion(totalGrams: 0, colorMix: [],
+                                      pendingContributions: [completion.id: 250])
+            let driver = try Driver(scene: scene)
+            defer { driver.finish() }
+            scene.dropFromAbove(completion)
+            driver.until { !landings.isEmpty }
+            XCTAssertEqual(landings, [completion.id])
+            XCTAssertEqual(scene.timeFusionSnapshot?.totalGrams, 250)
+
+            // Presentation actions can disappear while Home is acknowledging
+            // the receipt. The accounting transition must still finish.
+            scene.removeAllActions()
+            driver.step(20)
+            scene.configureTimeFusion(totalGrams: 250, colorMix: [])
+            driver.step(240)
+            assertProjection(scene, grams: 250)
+            XCTAssertTrue(scene.hasLandedPebble(withID: completion.id))
+            XCTAssertEqual(landings, [completion.id])
+        }
+    }
+
+    func testTimeAbsorptionWaitsForVisibleFramesAndFormsACrystalOnce() throws {
+        let scene = makeScene()
+        let completion = gem(grams: 100)
+        var transitions: [TimeFusionTransition] = []
+        scene.onTimeFusionFormed = { transitions.append($0) }
+        scene.configureTimeFusion(totalGrams: 2_400, colorMix: [],
+                                  pendingContributions: [completion.id: 100])
+        let driver = try Driver(scene: scene)
+        defer { driver.finish() }
+        scene.dropFromAbove(completion)
+        driver.until { scene.hasLandedPebble(withID: completion.id) }
+        scene.removeAllActions()
+        driver.resumeAfterGap(seconds: 10)
+        driver.step(5)
+        XCTAssertTrue(transitions.isEmpty)
+        XCTAssertNotNil(scene.childNode(withName: "//pebble.\(completion.id.uuidString)"))
+        driver.step(15)
+        assertProjection(scene, grams: 2_500)
+        XCTAssertEqual(transitions, [try XCTUnwrap(TimeFusionPolicy.transition(from: 2_400, to: 2_500))])
+        driver.step(240)
+        XCTAssertEqual(transitions.count, 1)
+    }
+
     func testAlreadyAccountedManualDropAddsNoTimeAndRestoreAddsNoRawBodies() throws {
         let scene = makeScene()
         let completion = gem(grams: 600, source: .manual)
@@ -228,6 +279,11 @@ final class TimeFusionSceneTests: XCTestCase {
                 time += 1.0 / 60
                 renderer.update(atTime: time)
             }
+        }
+
+        func resumeAfterGap(seconds: TimeInterval) {
+            time += seconds
+            renderer.update(atTime: time)
         }
 
         func until(_ condition: () -> Bool) {
