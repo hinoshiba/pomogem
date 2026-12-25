@@ -2,6 +2,56 @@ import UIKit
 
 @MainActor
 final class PomoGemAppDelegate: NSObject, UIApplicationDelegate {
+    // A live switcher gesture can display the jar, records and achievement
+    // text before backgrounding. Cover only this scene and keep the current
+    // hierarchy, timer orientation and deadlines intact until reactivation.
+    private final class ActivityPreviewCover: UILabel {}
+
+    override init() {
+        super.init()
+        let center = NotificationCenter.default
+        for name in [UIScene.willDeactivateNotification, UIScene.didEnterBackgroundNotification] {
+            center.addObserver(self, selector: #selector(hideActivityPreview), name: name, object: nil)
+        }
+        center.addObserver(self, selector: #selector(restoreActivityPreview),
+                           name: UIScene.didActivateNotification, object: nil)
+    }
+
+    @objc private func hideActivityPreview(_ note: Notification) {
+        guard let scene = note.object as? UIWindowScene else { return }
+        Self.cover(scene.windows)
+    }
+
+    @objc private func restoreActivityPreview(_ note: Notification) {
+        guard let scene = note.object as? UIWindowScene else { return }
+        Self.restore(scene.windows)
+    }
+
+    static func cover(_ windows: [UIWindow]) {
+        for window in windows where !window.isHidden && window.windowLevel == .normal {
+            let existing = window.subviews.first { $0 is ActivityPreviewCover }
+            let label = existing as? ActivityPreviewCover ?? ActivityPreviewCover()
+            label.text = Bundle.main.object(forInfoDictionaryKey: "CFBundleDisplayName") as? String ?? "PomoGem"
+            label.font = .preferredFont(forTextStyle: .headline)
+            label.textAlignment = .center
+            label.textColor = .label
+            label.backgroundColor = .systemBackground
+            label.frame = window.bounds
+            label.autoresizingMask = [.flexibleWidth, .flexibleHeight]
+            label.accessibilityElementsHidden = true
+            label.isUserInteractionEnabled = false
+            window.addSubview(label)
+        }
+    }
+
+    static func restore(_ windows: [UIWindow]) {
+        for window in windows {
+            for label in window.subviews where label is ActivityPreviewCover {
+                label.removeFromSuperview()
+            }
+        }
+    }
+
     func application(_ application: UIApplication,
                      supportedInterfaceOrientationsFor window: UIWindow?) -> UIInterfaceOrientationMask {
         guard let scene = window?.windowScene else { return .portrait }
