@@ -7,6 +7,73 @@ import XCTest
 /// work, the draw order that batching relies on, the idle tilt gate, the
 /// atlas and the bounded, pre-baked texture caches.
 final class JarRenderingPerformanceTests: XCTestCase {
+    @MainActor
+    func testRestoreKeepsTheFirstStonesLitWhenOnlyTheNodesChange() throws {
+        let scene = makeScene()
+        let study = (1...3).map { looseDescriptor(index: $0) }
+        let descriptors = study + [achievementDescriptor()]
+        scene.setScreenTimeObstacles(totalUnits: 4)
+        scene.restore(pebbles: descriptors)
+        let revision = scene.physicalContentRevision
+        let original = pebbles(in: scene)
+        for frame in 0..<3 {
+            if frame > 0 { scene.restore(pebbles: descriptors) }
+            scene.update(Double(frame) / 60)
+            scene.didSimulatePhysics()
+            let current = pebbles(in: scene)
+            XCTAssertEqual(current.count, original.count)
+            XCTAssertEqual(scene.physicalContentRevision, revision)
+            XCTAssertEqual(scene.representedPebbleCount, study.count)
+            if frame > 0 {
+                XCTAssertFalse(current.contains { body in original.contains { $0 === body } })
+            }
+            for pebble in current {
+                let lights = pebble.children.filter { $0.name == "pebble.earlyEffortAura" }
+                XCTAssertEqual(lights.count, pebble.descriptor.participatesInAggregation ? 1 : 0)
+            }
+        }
+        scene.restore(pebbles: descriptors + [looseDescriptor(index: 4)])
+        XCTAssertFalse(pebbles(in: scene).contains { $0.childNode(withName: "pebble.earlyEffortAura") != nil })
+    }
+
+    @MainActor
+    func testFrameCountsOnlyLiveStudyGemsOfTheSameLevelForFusion() throws {
+        let scene = makeScene()
+        let loose = (1...10).map { looseDescriptor(index: $0) }
+        let others = [aggregateDescriptor(), achievementDescriptor()]
+        scene.setScreenTimeObstacles(totalUnits: 12)
+        var requests: [JarAggregateRequest] = []
+        scene.onAggregateRequested = { requests.append($0) }
+        scene.restore(pebbles: others + loose.dropLast())
+        scene.update(0)
+        XCTAssertTrue(requests.isEmpty)
+        XCTAssertEqual(scene.representedPebbleCount, 19)
+
+        scene.restore(pebbles: others + loose.reversed())
+        scene.update(0.1)
+        scene.didSimulatePhysics()
+        scene.update(0.2)
+        XCTAssertEqual(requests.count, 1)
+        XCTAssertEqual(try XCTUnwrap(requests.first).pebbleIDs, loose.map(\.id))
+        XCTAssertEqual(scene.representedPebbleCount, 20)
+        XCTAssertEqual(scene.physicalAggregateCount, 2)
+        XCTAssertEqual(scene.physicalPebbleCount, scene.screenTimeObstaclePhysicalCount + 3)
+    }
+
+    @MainActor
+    func testFrameCapacityHysteresisUsesUnscaledLiveGems() {
+        let scene = makeScene()
+        scene.setScreenTimeObstacles(totalUnits: 120)
+        let stones = (1...120).map { looseDescriptor(index: $0) }
+        for (index, sample) in [(119, false), (120, true), (73, true), (72, false)].enumerated() {
+            scene.restore(pebbles: Array(stones.prefix(sample.0)) + [achievementDescriptor()])
+            scene.update(Double(index) / 60)
+            XCTAssertEqual(scene.isCapacityReliefActive, sample.1)
+            XCTAssertEqual(scene.representedPebbleCount, sample.0)
+            XCTAssertFalse(scene.isBakeInProgress)
+        }
+    }
+
     // MARK: Per-frame lighting pass
 
     @MainActor

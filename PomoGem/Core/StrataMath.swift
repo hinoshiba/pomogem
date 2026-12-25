@@ -695,7 +695,7 @@ enum StrataMath {
     /// ratios makes a 17pt manual stone consume more room than an 11.5pt stone,
     /// so visually full mixed jars bake before their bodies become wedged.
     static func capacityUnits(
-        pebbleRadii: [Double],
+        pebbleRadii: some Sequence<Double>,
         baselineRadius: Double = Double(Constants.Jar.measuredRadius)
     ) -> Double {
         let safeBaseline = max(0, baselineRadius)

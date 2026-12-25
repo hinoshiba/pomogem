@@ -840,7 +840,10 @@ final class JarScene: SKScene, SKPhysicsContactDelegate, ObservableObject {
     }
 
     private var livePebbles: [PebbleNode] {
-        allPebbleNodes.filter { !$0.isRemovedForBake }
+        worldNode.children.compactMap { child in
+            guard let pebble = child as? PebbleNode, !pebble.isRemovedForBake else { return nil }
+            return pebble
+        }
     }
 
     /// Includes source stones that have crossed the aggregation transaction
@@ -886,7 +889,11 @@ final class JarScene: SKScene, SKPhysicsContactDelegate, ObservableObject {
     /// stand-in). Black stones or milestone stones alone never keep the
     /// sensor on.
     var hasStudyGems: Bool {
-        livePebbles.contains {
+        containsStudyGems(in: livePebbles)
+    }
+
+    private func containsStudyGems(in pebbles: [PebbleNode]) -> Bool {
+        pebbles.contains {
             !$0.descriptor.isScreenTimeObstacle && !$0.descriptor.isAchievement
         }
     }
@@ -2021,6 +2028,9 @@ final class JarScene: SKScene, SKPhysicsContactDelegate, ObservableObject {
     /// insertion order — the order the node tree used to give — kept inside
     /// every layer's band (`JarZPosition.stackingSpan`).
     private func insertPebble(_ node: PebbleNode) {
+        // A restore or a history repair can recreate a lit gem with the
+        // same UUID. Its replacement has no spotlight children yet.
+        earlyEffortSpotlightIDs.remove(node.descriptor.id)
         if nextStackingIndex >= JarZPosition.stackingSlots {
             // Renumber the live bodies compactly, keeping their order.
             let ordered = allPebbleNodes.sorted { $0.zPosition < $1.zPosition }
@@ -3312,13 +3322,16 @@ final class JarScene: SKScene, SKPhysicsContactDelegate, ObservableObject {
         lastSceneUpdateTime = currentTime
         lastSceneUpdateUptime = uptime
         finishTimeAbsorptions(at: currentTime)
-        let capacity = StrataMath.capacityUnits(pebbleRadii: bakeEligibleRadii)
+        // Both decisions concern the chamber before any fusion or queued
+        // drop. A callback may change it, so keep this snapshot local.
+        let eligible = bakeEligiblePebbles
+        let capacity = StrataMath.capacityUnits(pebbleRadii: eligible.lazy.map { Double($0.localRadius) })
         if capacity >= Constants.Jar.aggregateCapacityUnits {
             isCapacityReliefActive = true
         } else if capacity <= Constants.Jar.postAggregateCapacityUnits {
             isCapacityReliefActive = false
         }
-        if !isBakeInProgress, needsAggregation {
+        if !isBakeInProgress, needsAggregation(in: eligible) {
             _ = beginBakeIfNeeded(force: false)
         }
         hasRenderedFrame = true
@@ -3379,11 +3392,16 @@ final class JarScene: SKScene, SKPhysicsContactDelegate, ObservableObject {
         super.didSimulatePhysics()
         updateTapPresentationTrackingIfNeeded()
         advanceEntryRituals()
-        landRestingNewGemsIfNeeded()
+        var bodies = livePebbles
+        if bodies.contains(where: { !$0.hasLanded }) {
+            landRestingNewGemsIfNeeded(in: bodies)
+            // A landing callback may restore or replace the visible pile.
+            bodies = livePebbles
+        }
         updateCompletionDropTrackingIfNeeded()
         advancePendingTapLaunchIfNeeded()
         var hasRestingLightSource = false
-        livePebbles.forEach { pebble in
+        bodies.forEach { pebble in
             pebble.updatePresentationLighting(horizontal: opticalTiltFraction)
             if !pebble.descriptor.isScreenTimeObstacle, !pebble.descriptor.isTutorial,
                castsPileLight(pebble) {
@@ -5083,7 +5101,7 @@ final class JarScene: SKScene, SKPhysicsContactDelegate, ObservableObject {
         // Once the live chamber reaches capacity, preserve the rest of the
         // queue until the last spawned stone has landed and its reward beat is
         // visible. The following update frame can then bake safely.
-        if needsAggregation {
+        if needsAggregation() {
             _ = beginBakeIfNeeded(force: false)
             return
         }
@@ -5491,9 +5509,9 @@ final class JarScene: SKScene, SKPhysicsContactDelegate, ObservableObject {
     /// receipts, the onboarding trial and the completion-drop guard all
     /// wait for this landing, so it must never starve. Under the default
     /// gravity a new gem is slow only once a landing contact has landed it.
-    private func landRestingNewGemsIfNeeded() {
+    private func landRestingNewGemsIfNeeded(in pebbles: [PebbleNode]) {
         let now = lastSceneUpdateTime
-        for pebble in livePebbles where !pebble.hasLanded {
+        for pebble in pebbles where !pebble.hasLanded {
             let id = pebble.descriptor.id
             guard enteringPhases[id] == nil, let body = pebble.physicsBody else {
                 slowNewGemSince[id] = nil
@@ -5783,17 +5801,23 @@ final class JarScene: SKScene, SKPhysicsContactDelegate, ObservableObject {
         resumeSimulation()
     }
 
-    private var needsAggregation: Bool {
+    private func needsAggregation(in snapshot: [PebbleNode]? = nil) -> Bool {
         guard timeFusionSnapshot == nil else { return false }
-        let countsByLevel = Dictionary(grouping: bakeEligiblePebbles) {
-            $0.descriptor.aggregateLevel
-        }
+        let eligible = snapshot ?? bakeEligiblePebbles
+        guard StrataMath.shouldRollUpAggregateLevel(count: eligible.count) else { return false }
         // Every complete decimal group is a meaningful progress beat. Waiting
         // for physical capacity made the first ×10 crystal appear only after
         // roughly 120 normal sessions, hiding early progress for weeks.
-        return countsByLevel.contains {
-            StrataMath.shouldRollUpAggregateLevel(count: $0.value.count)
+        // Only the transaction itself needs the actual groups and their
+        // chronological order. The per-frame check can stop at the first ten.
+        var counts: [Int: Int] = [:]
+        for pebble in eligible {
+            let level = pebble.descriptor.aggregateLevel
+            let count = counts[level, default: 0] + 1
+            if StrataMath.shouldRollUpAggregateLevel(count: count) { return true }
+            counts[level] = count
         }
+        return false
     }
 
     private func aggregationSelection(
@@ -7008,9 +7032,10 @@ final class JarScene: SKScene, SKPhysicsContactDelegate, ObservableObject {
     /// computed from `livePebbles`, avoiding a second, potentially stale
     /// emptiness source.
     private func publishPhysicalContentChangeIfNeeded(force: Bool = false) {
-        refreshEarlyEffortSpotlightsIfNeeded()
-        let count = physicalPebbleCount
-        let hasStudyGems = self.hasStudyGems
+        let bodies = livePebbles
+        refreshEarlyEffortSpotlightsIfNeeded(in: bodies)
+        let count = bodies.count
+        let hasStudyGems = containsStudyGems(in: bodies)
         guard force
             || count != lastPublishedPhysicalPebbleCount
             || hasStudyGems != lastPublishedHasStudyGems
@@ -7023,20 +7048,18 @@ final class JarScene: SKScene, SKPhysicsContactDelegate, ObservableObject {
     /// A 520pt bottle can visually swallow an honest 11.5pt first stone. Keep
     /// one-to-three loose study stones discoverable with a non-colliding aura;
     /// aggregates, achievements and later progress retain their own hierarchy.
-    private func refreshEarlyEffortSpotlightsIfNeeded() {
-        let studyBodies = livePebbles.filter {
-            !$0.isRemovedForBake && $0.descriptor.participatesInAggregation
-        }
-        let nextIDs: Set<UUID>
-        if (1...3).contains(studyBodies.count),
-           studyBodies.allSatisfy({ !$0.descriptor.isAggregate }) {
-            nextIDs = Set(studyBodies.map(\.descriptor.id))
-        } else {
-            nextIDs = []
+    private func refreshEarlyEffortSpotlightsIfNeeded(in pebbles: [PebbleNode]) {
+        var nextIDs = Set<UUID>()
+        for body in pebbles where body.descriptor.participatesInAggregation {
+            guard !body.descriptor.isAggregate, nextIDs.count < 3 else {
+                nextIDs.removeAll()
+                break
+            }
+            nextIDs.insert(body.descriptor.id)
         }
         guard nextIDs != earlyEffortSpotlightIDs else { return }
         earlyEffortSpotlightIDs = nextIDs
-        livePebbles.forEach {
+        pebbles.forEach {
             $0.setEarlyEffortSpotlight(nextIDs.contains($0.descriptor.id))
         }
     }
