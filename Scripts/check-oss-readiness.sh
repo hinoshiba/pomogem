@@ -45,6 +45,7 @@ PomoGem.xcodeproj/project.pbxproj
 PomoGem.xcodeproj/xcshareddata/xcschemes/PomoGem.xcscheme
 PomoGem/Resources/PrivacyInfo.xcprivacy
 PomoGemWidgets/PrivacyInfo.xcprivacy
+PomoGemScreenTimeMonitor/PrivacyInfo.xcprivacy
 Brand/AppIcon-FocusCycle-v5-source.png
 PomoGem/Resources/Assets.xcassets/AppIcon.appiconset/AppIcon-FocusCycle-v5.png
 http_dists/og-pomogem-v1.png
@@ -136,6 +137,7 @@ python3 Scripts/l10n/l10n.py check --strict
 plutil -lint PomoGem/Info.plist >/dev/null
 plutil -lint PomoGem/Resources/PrivacyInfo.xcprivacy >/dev/null
 plutil -lint PomoGemWidgets/PrivacyInfo.xcprivacy >/dev/null
+plutil -lint PomoGemScreenTimeMonitor/PrivacyInfo.xcprivacy >/dev/null
 plutil -lint PomoGem/PomoGem.entitlements >/dev/null
 plutil -lint PomoGemWidgets/PomoGemWidgets.entitlements >/dev/null
 python3 - <<'PY'
@@ -248,6 +250,10 @@ require(monitor_entitlements == {
 monitor_manifest = load("PomoGemScreenTimeMonitor/PrivacyInfo.xcprivacy")
 require(monitor_manifest.get("NSPrivacyTracking") is False, "monitor must not track users")
 require(monitor_manifest.get("NSPrivacyCollectedDataTypes") == [], "monitor must not collect data")
+require(monitor_manifest.get("NSPrivacyAccessedAPITypes") == [{
+    "NSPrivacyAccessedAPIType": "NSPrivacyAccessedAPICategoryFileTimestamp",
+    "NSPrivacyAccessedAPITypeReasons": ["C617.1"],
+}], "monitor must only declare App Group file metadata checks")
 
 widget_entitlements = load("PomoGemWidgets/PomoGemWidgets.entitlements")
 for forbidden in (

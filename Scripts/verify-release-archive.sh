@@ -522,8 +522,12 @@ validate_privacy_manifest(
     {},
 )
 
-validate_privacy_manifest(Path(monitor_privacy_raw), "Screen Time monitor", {},
-                          includes_tracking_domains=False)
+validate_privacy_manifest(
+    Path(monitor_privacy_raw),
+    "Screen Time monitor",
+    {"NSPrivacyAccessedAPICategoryFileTimestamp": {"C617.1"}},
+    includes_tracking_domains=False,
+)
 
 print("  bundle metadata, architecture record, both extensions, and privacy manifests: ok")
 PY
