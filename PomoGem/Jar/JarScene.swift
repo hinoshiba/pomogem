@@ -89,6 +89,14 @@ final class JarScene: SKScene, SKPhysicsContactDelegate, ObservableObject {
     private var pendingTimeContributions: [UUID: Int] = [:]
     private var absorbedTimeSessionIDs = Set<UUID>()
     private var absorbedTimeSessionOrder: [UUID] = []
+    private struct PendingTimeAbsorption {
+        weak var pebble: PebbleNode?
+        var deadline: TimeInterval
+        let transition: TimeFusionTransition?
+        let generation: Int
+    }
+
+    private var pendingTimeAbsorptions: [PendingTimeAbsorption] = []
     private var timeFusionGeneration = 0
     private var timeFusionEpochID: UUID?
     var onAggregateRequested: ((JarAggregateRequest) -> Void)?
@@ -917,6 +925,7 @@ final class JarScene: SKScene, SKPhysicsContactDelegate, ObservableObject {
             && totalGrams == 0 && pendingContributions.isEmpty
         if epochChanged || resetToEmpty {
             timeFusionGeneration &+= 1
+            pendingTimeAbsorptions.removeAll()
             absorbedTimeSessionIDs.removeAll()
             absorbedTimeSessionOrder.removeAll()
             let obsoleteIDs = Set(dropQueue.map { $0.descriptor.id })
@@ -995,30 +1004,37 @@ final class JarScene: SKScene, SKPhysicsContactDelegate, ObservableObject {
         let next = NonnegativeIntPolicy.sum([previous.totalGrams, contribution])
         timeFusionSnapshot = TimeFusionPolicy.snapshot(totalGrams: next)
         let transition = TimeFusionPolicy.transition(from: previous.totalGrams, to: next)
-        let generation = timeFusionGeneration
-        // Never replace physics bodies inside a contact callback. Keep the
-        // just-landed gem visible briefly, then absorb it into the exact time
-        // projection. Home receives its original session ID in onLanding.
-        run(.sequence([
-            .wait(forDuration: reduceMotion ? 0.01 : 0.22),
-            .run { [weak self, weak pebble] in
-                guard let self else { return }
-                pebble?.removeFromParent()
-                self.refreshTimeFusionBodies()
-                if let transition, generation == self.timeFusionGeneration,
-                   (self.timeFusionSnapshot?.totalGrams ?? 0) >= transition.afterGrams {
-                    if let formed = self.livePebbles.first(where: {
-                        $0.descriptor.isTimeProjection
-                            && $0.descriptor.aggregateLevel == transition.destinationLevel
-                    }) {
-                        self.presentFusionFinale(for: formed)
-                    }
-                    self.onTimeFusionFormed?(transition)
-                }
-                self.publishPhysicalContentChangeIfNeeded()
-                self.resumeSimulation()
+        // Never replace a physics body inside its contact callback. Keep the
+        // landed gem for the same short beat, but make its removal part of
+        // the scene update even if presentation actions are interrupted.
+        pendingTimeAbsorptions.append(PendingTimeAbsorption(
+            pebble: pebble,
+            deadline: lastSceneUpdateTime + (reduceMotion ? 0.01 : 0.22),
+            transition: transition,
+            generation: timeFusionGeneration
+        ))
+    }
+
+    private func finishTimeAbsorptions(at currentTime: TimeInterval) {
+        guard !pendingTimeAbsorptions.isEmpty else { return }
+        let ready = pendingTimeAbsorptions.filter { $0.deadline <= currentTime }
+        guard !ready.isEmpty else { return }
+        pendingTimeAbsorptions.removeAll { $0.deadline <= currentTime }
+        for landing in ready { landing.pebble?.removeFromParent() }
+        refreshTimeFusionBodies()
+        for landing in ready {
+            guard let transition = landing.transition, landing.generation == timeFusionGeneration,
+                  (timeFusionSnapshot?.totalGrams ?? 0) >= transition.afterGrams
+            else { continue }
+            if let formed = livePebbles.first(where: {
+                $0.descriptor.isTimeProjection
+                    && $0.descriptor.aggregateLevel == transition.destinationLevel
+            }) {
+                presentFusionFinale(for: formed)
             }
-        ]))
+            onTimeFusionFormed?(transition)
+        }
+        resumeSimulation()
     }
 
     /// Establishes a quiet baseline when Home loads its device-local ledger.
@@ -3295,6 +3311,7 @@ final class JarScene: SKScene, SKPhysicsContactDelegate, ObservableObject {
         shiftDeadlinesOverASteppingGap(currentTime: currentTime, uptime: uptime)
         lastSceneUpdateTime = currentTime
         lastSceneUpdateUptime = uptime
+        finishTimeAbsorptions(at: currentTime)
         let capacity = StrataMath.capacityUnits(pebbleRadii: bakeEligibleRadii)
         if capacity >= Constants.Jar.aggregateCapacityUnits {
             isCapacityReliefActive = true
@@ -3338,6 +3355,9 @@ final class JarScene: SKScene, SKPhysicsContactDelegate, ObservableObject {
         let frameGap = currentTime - lastSceneUpdateTime
         if lastSceneUpdateTime > 0, frameGap.isFinite, frameGap > Self.steppingGap {
             if let started = idleSampleStartedAt { idleSampleStartedAt = started + frameGap }
+            for index in pendingTimeAbsorptions.indices {
+                pendingTimeAbsorptions[index].deadline += frameGap
+            }
             for (id, since) in slowNewGemSince { slowNewGemSince[id] = since + frameGap }
             for (id, phase) in enteringPhases {
                 switch phase {
@@ -6767,6 +6787,12 @@ final class JarScene: SKScene, SKPhysicsContactDelegate, ObservableObject {
             return
         }
 
+        // A landed receipt still has one frame transaction left. Even the
+        // hard stop for a tap or shake must let its projection finish.
+        guard pendingTimeAbsorptions.isEmpty else {
+            resetIdleObservation()
+            return
+        }
         if let interactionMotionWindow,
            interactionMotionWindow.mustStop(at: uptime) {
             // A scale transition in flight (at most 0.5 s) finishes first:
