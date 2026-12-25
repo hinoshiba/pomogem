@@ -3,6 +3,60 @@ import XCTest
 @testable import PomoGem
 
 final class TimerOrientationTests: XCTestCase {
+    @MainActor
+    func testSwitcherCoversPresentedRecordsAndPreservesTheJarAndOtherWindows() throws {
+        let scene = try XCTUnwrap(UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }.first)
+        let window = UIWindow(windowScene: scene)
+        let other = UIWindow(windowScene: scene)
+        let prompt = UIWindow(windowScene: scene)
+        defer {
+            for item in [window, other, prompt] {
+                item.isHidden = true
+                item.windowScene = nil
+            }
+        }
+        let initialCount = window.subviews.count
+        PomoGemAppDelegate.cover([window])
+        XCTAssertEqual(window.subviews.count, initialCount)
+        prompt.windowLevel = .alert
+        prompt.isHidden = false
+        other.isHidden = false
+        window.isHidden = false
+        let otherCount = other.subviews.count
+        let promptCount = prompt.subviews.count
+        let jar = UIView(frame: window.bounds)
+        window.addSubview(jar)
+        let count = window.subviews.count
+        PomoGemAppDelegate.cover([window, prompt])
+        let label = try XCTUnwrap(window.subviews.last as? UILabel)
+        let name = try XCTUnwrap(Bundle.main.object(forInfoDictionaryKey: "CFBundleDisplayName") as? String)
+        XCTAssertEqual(label.text, name)
+        XCTAssertFalse(label.isUserInteractionEnabled)
+        XCTAssertTrue(label.accessibilityElementsHidden)
+        XCTAssertEqual(label.frame, window.bounds)
+        XCTAssertTrue(label.autoresizingMask.contains([.flexibleWidth, .flexibleHeight]))
+        let background = try XCTUnwrap(label.backgroundColor)
+        for mode in [UIUserInterfaceStyle.light, .dark] {
+            let traits = UITraitCollection { $0.userInterfaceStyle = mode }
+            XCTAssertEqual(background.resolvedColor(with: traits).cgColor.alpha, 1)
+        }
+
+        let records = UIView(frame: window.bounds)
+        window.addSubview(records)
+        PomoGemAppDelegate.cover([window])
+        XCTAssertTrue(window.subviews.last === label)
+        XCTAssertEqual(window.subviews.count, count + 2)
+        XCTAssertEqual(other.subviews.count, otherCount)
+        XCTAssertEqual(prompt.subviews.count, promptCount)
+        PomoGemAppDelegate.restore([other])
+        XCTAssertTrue(label.superview === window)
+        PomoGemAppDelegate.restore([window])
+        PomoGemAppDelegate.restore([window])
+        XCTAssertNil(label.superview)
+        XCTAssertTrue(jar.superview === window)
+        XCTAssertTrue(window.subviews.last === records)
+    }
+
     func testHomeRevealRequiresPortraitBoundsAndCompletedActiveSceneTransition() {
         let portrait = CGSize(width: 390, height: 844)
         let landscape = CGSize(width: 844, height: 390)
