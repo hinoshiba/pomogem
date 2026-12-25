@@ -500,21 +500,17 @@ final class ScreenTimeMonitoring {
                 "threshold ignored kind=\(kind.rawValue, privacy: .public) reason=name")
             return
         }
-        let runID: UUID
-        if eventParts.count == 2 {
-            guard let candidate = UUID(uuidString: String(eventParts[0])),
-                  let run = try store.snapshot().runs.first(where: { $0.id == candidate }),
-                  run.registrationID == registrationID else {
-                count(threshold: .ignoredByName, statusUnknown: statusUnknown, now: now)
-                return
-            }
-            runID = candidate
-        } else {
-            runID = registrationID
+        let shared = eventParts.count == 2
+        guard let runID = shared ? UUID(uuidString: String(eventParts[0])) : registrationID else {
+            count(threshold: .ignoredByName, statusUnknown: statusUnknown, now: now)
+            return
         }
-        let recorded = try store.record(runID: runID, threshold: threshold, now: now)
-        count(threshold: recorded ? .recorded : .ignoredByLedger,
-              statusUnknown: statusUnknown, now: now)
+        let outcome = try store.recordThreshold(
+            runID: runID, registrationID: shared ? registrationID : nil,
+            threshold: threshold, statusUnknown: statusUnknown, now: now
+        )
+        guard outcome != .ignoredByName else { return }
+        let recorded = outcome == .recorded
         ScreenTimeLog.monitoring.notice("""
             threshold \(recorded ? "recorded" : "ignored reason=ledger", privacy: .public) \
             kind=\(kind.rawValue, privacy: .public) \

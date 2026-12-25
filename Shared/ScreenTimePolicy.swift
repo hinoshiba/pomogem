@@ -457,26 +457,37 @@ struct ScreenTimeState: Codable {
         pruneConsumedRuns()
     }
 
-    mutating func record(runID: UUID, threshold: Int, now: Date) {
-        guard (1...ScreenTimePolicy.maximumDailyThreshold).contains(threshold),
-              let index = runs.firstIndex(where: { $0.id == runID && $0.active }),
-              configuration.enabled, contextKey != nil, contextIsActive else { return }
+    /// Resolve the optional shared registration against the same run that is
+    /// about to receive the threshold. Legacy single-run activities use no scope.
+    @discardableResult
+    mutating func record(
+        runID: UUID, registrationID: UUID? = nil, threshold: Int, now: Date
+    ) -> ScreenTimeCallbackCounters.ThresholdOutcome {
+        guard let index = runs.firstIndex(where: { $0.id == runID }) else {
+            return registrationID == nil ? .ignoredByLedger : .ignoredByName
+        }
         let run = runs[index]
+        if let registrationID, run.registrationID != registrationID { return .ignoredByName }
+        guard (1...ScreenTimePolicy.maximumDailyThreshold).contains(threshold),
+              run.active, configuration.enabled, contextKey != nil, contextIsActive else {
+            return .ignoredByLedger
+        }
         guard now >= run.startedAt,
               // A previous day's delayed callback is safely ignored. Event names
               // carry the run UUID, so it can never award today's usage instead.
               now < run.dayEnd,
               now.timeIntervalSince(run.startedAt) >= Double(threshold * 600),
-              threshold > run.highestThreshold else { return }
-        if run.lane == .learning, isLearningPaused(at: now) || !learningAllowedBySubscription { return }
+              threshold > run.highestThreshold else { return .ignoredByLedger }
+        if run.lane == .learning, isLearningPaused(at: now) || !learningAllowedBySubscription { return .ignoredByLedger }
         let delta = threshold - run.highestThreshold
         if run.lane == .distraction {
             let (total, overflow) = negativeGemCount.addingReportingOverflow(delta)
-            guard !overflow else { return }
+            guard !overflow else { return .ignoredByLedger }
             negativeGemCount = total
         }
         runs[index].highestThreshold = threshold
         runs[index].observedAt = now
+        return .recorded
     }
 
     func pendingLearningReceipts(limit: Int) -> [ScreenTimeReceipt] {
@@ -539,29 +550,53 @@ struct ScreenTimeState: Codable {
         guard version == 1, negativeGemCount >= 0,
               lastRepairAttemptAt?.timeIntervalSince1970.isFinite != false,
               learningPausedUntil?.timeIntervalSince1970.isFinite != false,
-              callbackCounters?.isValid != false,
-              Set(runs.map(\.id)).count == runs.count,
-              Set(runs.filter(\.active).map(\.activityPrefix)).count <= ScreenTimeLane.allCases.count,
-              runs.filter({ $0.active && $0.lane == .distraction }).count <= 1 else { return false }
-        let learningRuns = runs.filter { $0.active && $0.lane == .learning }
-        guard learningRuns.count <= max(1, configuration.learningThemeIDs.count),
-              Set(learningRuns.compactMap(\.themeID)).count == learningRuns.compactMap(\.themeID).count,
-              Set(learningRuns.map(\.activityPrefix)).count <= 1 else { return false }
-        if let first = learningRuns.first {
-            guard learningRuns.allSatisfy({
-                $0.dayStart == first.dayStart && $0.dayEnd == first.dayEnd && $0.timeZoneID == first.timeZoneID
-            }), Set(learningRuns.filter { !$0.includesPastActivity }.map(\.startedAt)).count <= 1 else { return false }
+              callbackCounters?.isValid != false else { return false }
+
+        var seen = Set<UUID>()
+        seen.reserveCapacity(runs.count)
+        var hasDistraction = false
+        var firstLearning: ScreenTimeRun?
+        var learningCount = 0
+        var learningThemes = Set<UUID>()
+        var freshStart: Date?
+        for run in runs {
+            guard seen.insert(run.id).inserted,
+                  run.dayStart.timeIntervalSince1970.isFinite, run.dayEnd.timeIntervalSince1970.isFinite,
+                  run.startedAt.timeIntervalSince1970.isFinite, run.dayEnd > run.dayStart,
+                  run.startedAt >= run.dayStart, run.startedAt < run.dayEnd,
+                  (0...ScreenTimePolicy.maximumDailyThreshold).contains(run.highestThreshold),
+                  (0...run.highestThreshold).contains(run.acknowledgedThrough) else { return false }
+            if let observedAt = run.observedAt {
+                guard observedAt.timeIntervalSince1970.isFinite,
+                      observedAt >= run.startedAt, observedAt < run.dayEnd else { return false }
+            }
+            if run.highestThreshold > 0 {
+                guard run.observedAt != nil, run.lane != .learning || run.themeID != nil else { return false }
+            }
+            guard run.active else { continue }
+
+            // At most one active registration per lane. Compare the UUIDs that
+            // make up activityPrefix without allocating activity names on every read.
+            switch run.lane {
+            case .distraction:
+                guard !hasDistraction else { return false }
+                hasDistraction = true
+            case .learning:
+                learningCount += 1
+                if let themeID = run.themeID, !learningThemes.insert(themeID).inserted { return false }
+                if let firstLearning {
+                    guard (run.registrationID ?? run.id) == (firstLearning.registrationID ?? firstLearning.id),
+                          run.dayStart == firstLearning.dayStart, run.dayEnd == firstLearning.dayEnd,
+                          run.timeZoneID == firstLearning.timeZoneID else { return false }
+                } else {
+                    firstLearning = run
+                }
+                if !run.includesPastActivity {
+                    if let freshStart, run.startedAt != freshStart { return false }
+                    freshStart = run.startedAt
+                }
+            }
         }
-        return runs.allSatisfy { run in
-            run.dayStart.timeIntervalSince1970.isFinite && run.dayEnd.timeIntervalSince1970.isFinite &&
-            run.startedAt.timeIntervalSince1970.isFinite && run.dayEnd > run.dayStart &&
-            run.startedAt >= run.dayStart && run.startedAt < run.dayEnd &&
-            (0...ScreenTimePolicy.maximumDailyThreshold).contains(run.highestThreshold) &&
-            (0...run.highestThreshold).contains(run.acknowledgedThrough) &&
-            (run.observedAt == nil || (run.observedAt!.timeIntervalSince1970.isFinite &&
-                                      run.observedAt! >= run.startedAt && run.observedAt! < run.dayEnd)) &&
-            (run.highestThreshold == 0 || run.observedAt != nil) &&
-            (run.lane != .learning || run.highestThreshold == 0 || run.themeID != nil)
-        }
+        return learningCount <= 1 || learningCount <= configuration.learningThemeIDs.count
     }
 }

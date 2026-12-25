@@ -205,6 +205,31 @@ final class ScreenTimeCallbackDiagnosticsTests: XCTestCase {
         }
     }
 
+    func testSharedRegistrationMatchesTheEventBeforeAwardingOrCounting() throws {
+        try withLedger { store, initial in
+            let monitor = ScreenTimeMonitoring(store: store, center: FakeCenter(),
+                                               authorization: { true })
+            let owner = UUID()
+            let run = initial.runs[0].id
+            try store.update { $0.runs[0].registrationID = owner }
+            let event = run.uuidString + ".1"
+            let name = ScreenTimePolicy.activityPrefix + owner.uuidString + ".0"
+            let foreign = ScreenTimePolicy.activityPrefix + UUID().uuidString + ".0"
+            try monitor.handleThreshold(eventName: event, activityName: foreign, now: now)
+            XCTAssertEqual(try store.snapshot().runs[0].highestThreshold, 0)
+            try monitor.handleThreshold(eventName: event, activityName: name, now: now)
+            try monitor.handleThreshold(eventName: event, activityName: name, now: now)
+            try monitor.handleThreshold(eventName: UUID().uuidString + ".1", activityName: name, now: now)
+            let state = try store.snapshot()
+            let counters = try XCTUnwrap(state.callbackCounters)
+            XCTAssertEqual(counters.thresholds, 4)
+            XCTAssertEqual(counters.thresholdsIgnoredByName, 2)
+            XCTAssertEqual(counters.thresholdsIgnoredByLedger, 1)
+            XCTAssertEqual(counters.thresholdsRecorded, 1)
+            XCTAssertEqual(state.runs[0].highestThreshold, 1)
+        }
+    }
+
     func testAForeignActivityNameIsCountedAsIgnoredByName() throws {
         try withLedger { store, _ in
             let monitor = ScreenTimeMonitoring(store: store, center: FakeCenter(),
@@ -288,6 +313,10 @@ final class ScreenTimeCallbackDiagnosticsTests: XCTestCase {
 
         try monitor.handleInterval(activityName: "com.example.other", phase: .start, now: now)
         try monitor.handleThreshold(eventName: "1", activityName: "com.example.other", now: now)
+        // The OS can deliver a well-formed event for a retired registration.
+        let activity = ScreenTimePolicy.activityPrefix + UUID().uuidString + ".0"
+        try monitor.handleThreshold(eventName: "1", activityName: activity, now: now)
+        try monitor.handleThreshold(eventName: UUID().uuidString + ".1", activityName: activity, now: now)
 
         let ledger = directory.appendingPathComponent("ScreenTime/ledger.json")
         XCTAssertFalse(FileManager.default.fileExists(atPath: ledger.path))
