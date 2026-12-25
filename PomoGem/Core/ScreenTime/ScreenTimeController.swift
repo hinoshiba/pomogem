@@ -1088,9 +1088,10 @@ enum ScreenTimeOwnerBoundaryPolicy {
     @MainActor
     static func retire(
         for transition: HostTransition,
-        on controller: ScreenTimeController = .shared
+        on controller: ScreenTimeController? = nil
     ) {
         guard retiresLease(for: transition) else { return }
+        let controller = controller ?? .shared
         // The focus shield's record is deliberately not owner-bound, and
         // `suspendForContextRetirement` does nothing without a bound lease
         // (a cold launch that never admitted persistence, a change before

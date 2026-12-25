@@ -598,7 +598,7 @@ final class ScreenTimeMonitoring {
               // refusal (excessiveActivities and friends) would otherwise be
               // retried on ordinary traffic all day. A pass skipped for lock
               // contention is not an attempt and does not consume the day.
-              state.lastRepairAttemptAt.map { calendar.startOfDay(for: $0) != dayStart } ?? true
+              state.lastRepairAttemptAt.map({ calendar.startOfDay(for: $0) != dayStart }) ?? true
         else { return }
         ScreenTimeLog.monitoring.notice("repair pass reason=no-active-run")
         do {
