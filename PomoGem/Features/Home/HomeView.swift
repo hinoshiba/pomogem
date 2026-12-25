@@ -4632,14 +4632,15 @@ struct HomeView: View {
         let canRevealDrop = !rewardDropRevealIsPending
             && breakOffer == nil
             && !rewardDropSurfaceIsObscured
-        for id in ScreenTimeGemDropStore.load()
-        where scene.hasLandedPebble(withID: id) {
-            ScreenTimeGemDropStore.remove(id)
+        let screenTimeIDs = ScreenTimeGemDropStore.load()
+        let landedIDs = Set(screenTimeIDs.filter { scene.hasLandedPebble(withID: $0) })
+        if !landedIDs.isEmpty {
+            ScreenTimeGemDropStore.remove(landedIDs)
             jarStageState.screenTimeDropRevision &+= 1
         }
         let awaitingDropIDs = Set(pendingReceipts.filter {
             $0.dropPhase == .awaitingLanding
-        }.map(\.id)).union(ScreenTimeGemDropStore.load())
+        }.map(\.id)).union(screenTimeIDs.filter { !landedIDs.contains($0) })
         let heldIDs = Set(pendingReceipts.filter {
             $0.isAwaitingAcknowledgement || ($0.requiresDrop && !canRevealDrop)
         }.map(\.id)).union(markedLocalCompletions.filter(hasLocalCompletionMarker).map(\.id))
@@ -4774,15 +4775,20 @@ struct HomeView: View {
                         )
                     }
                 )
+            var retiredIDs = Set<UUID>()
             for id in screenTimeIDs {
                 if let session = try BoundedHistoryPolicy.resolvedSession(
                     id: id, epochID: currentActivityEpochID, context: modelContext
                 ), session.effectiveSource == .screenTime, StudySessionIntegrityPolicy.isSupported(session) {
                     resolved.append(session)
                 } else {
-                    ScreenTimeGemDropStore.remove(id)
-                    jarStageState.screenTimeDropRevision &+= 1
+                    retiredIDs.insert(id)
                 }
+            }
+            // Finish every throwing lookup before editing the durable queue.
+            if !retiredIDs.isEmpty {
+                ScreenTimeGemDropStore.remove(retiredIDs)
+                jarStageState.screenTimeDropRevision &+= 1
             }
             let resolvedIDs = Set(resolved.map(\.id))
             // Keep a just-landed older reward visible for this Home generation.

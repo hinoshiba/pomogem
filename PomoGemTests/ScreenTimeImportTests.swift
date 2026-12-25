@@ -323,6 +323,46 @@ final class ScreenTimeImportTests: XCTestCase {
         XCTAssertTrue(ScreenTimeGemDropStore.load(defaults: defaults).isEmpty)
     }
 
+    func testAnimationQueueKeepsTheOldestUniqueIDsAndRetiresABatchInOrder() throws {
+        let suite = "ScreenTimeImportTests.\(UUID().uuidString)"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let limit = ScreenTimeGemDropStore.maximumCount
+        let ids = (0..<(limit + 2)).map { _ in UUID() }
+        ScreenTimeGemDropStore.append([ids[0]] + ids + ids, defaults: defaults)
+        XCTAssertEqual(ScreenTimeGemDropStore.load(defaults: defaults), Array(ids.prefix(limit)))
+        let retired = Set(stride(from: 0, to: limit, by: 2).map { ids[$0] })
+        ScreenTimeGemDropStore.remove(retired, defaults: defaults)
+        ScreenTimeGemDropStore.remove(retired, defaults: defaults)
+        ScreenTimeGemDropStore.append([ids[1], ids[limit]], defaults: defaults)
+        let kept = ids.prefix(limit).filter { !retired.contains($0) }
+        XCTAssertEqual(ScreenTimeGemDropStore.load(defaults: defaults), kept + [ids[limit]])
+    }
+
+    func testAnimationQueueRejectsEventsWithoutAMountedOwner() throws {
+        let suite = "ScreenTimeImportTests.\(UUID().uuidString)"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let first = AccountDataNamespace()
+        let firstID = UUID()
+        AccountScopedLocalState.activateLocalOnly(namespace: first, standardDefaults: defaults)
+        ScreenTimeGemDropStore.append([firstID], defaults: defaults)
+        AccountScopedLocalState.beginCloudBoundary(standardDefaults: defaults)
+        let inactive = AccountScopedLocalState.defaultsKey(base: "screen-time.pending-gem-drops.v1", defaults: defaults)
+        ScreenTimeGemDropStore.append([UUID()], defaults: defaults)
+        XCTAssertNil(defaults.object(forKey: inactive))
+        let stale = UUID()
+        defaults.set([stale.uuidString], forKey: inactive)
+        XCTAssertTrue(ScreenTimeGemDropStore.load(defaults: defaults).isEmpty)
+        ScreenTimeGemDropStore.remove(stale, defaults: defaults)
+        ScreenTimeGemDropStore.removeAll(defaults: defaults)
+        XCTAssertEqual(defaults.stringArray(forKey: inactive), [stale.uuidString])
+        AccountScopedLocalState.activateLocalOnly(namespace: AccountDataNamespace(), standardDefaults: defaults)
+        XCTAssertTrue(ScreenTimeGemDropStore.load(defaults: defaults).isEmpty)
+        AccountScopedLocalState.activateLocalOnly(namespace: first, standardDefaults: defaults)
+        XCTAssertEqual(ScreenTimeGemDropStore.load(defaults: defaults), [firstID])
+    }
+
     func testCompleteErasureRemovesLedgerAndCannotReviveDelayedAwards() throws {
         let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         defer { try? FileManager.default.removeItem(at: directory) }
@@ -429,6 +469,76 @@ final class ScreenTimeArrivalSummaryTests: XCTestCase {
         XCTAssertEqual(Tally.blackStoneStep(acknowledged: 12, current: 14).newStones, 2)
         XCTAssertEqual(Tally.blackStoneStep(acknowledged: 14, current: 0).newStones, 0, "A clear or reset says nothing")
         XCTAssertEqual(Tally.blackStoneStep(acknowledged: 14, current: 0).acknowledge, 0)
+    }
+
+    func testCancelledSummaryCannotReappearInTheNextBatch() async throws {
+        let announcer = ScreenTimeArrivalAnnouncer(acknowledgedKey: { "first" }, quietInterval: .zero)
+        let next = expectation(description: "Next batch only")
+        announcer.noteLearningLanding(subjectName: "Previous") { _, _ in XCTFail("Cancelled summary") }
+        announcer.cancel()
+        announcer.noteLearningLanding(subjectName: "Next") { text, _ in
+            XCTAssertEqual(text, "スクリーンタイム：Next +10分（1粒）")
+            next.fulfill()
+        }
+        await fulfillment(of: [next], timeout: 5)
+    }
+
+    func testQueuedSummaryCannotCombineTwoOwners() async throws {
+        var owner = "first"
+        let announcer = ScreenTimeArrivalAnnouncer(acknowledgedKey: { owner }, quietInterval: .zero)
+        let next = expectation(description: "Current owner only")
+        announcer.noteLearningLanding(subjectName: "Previous") { _, _ in XCTFail("Previous owner") }
+        owner = "second"
+        announcer.noteLearningLanding(subjectName: "Next") { text, _ in
+            XCTAssertEqual(text, "スクリーンタイム：Next +10分（1粒）")
+            next.fulfill()
+        }
+        await fulfillment(of: [next], timeout: 5)
+    }
+
+    func testOwnerIsRecheckedAfterQuietEvenWithoutAnotherArrival() async {
+        let checked = expectation(description: "Resolve owner again before presenting")
+        var mounted = true
+        let announcer = ScreenTimeArrivalAnnouncer(acknowledgedKey: {
+            if mounted { return "original" }
+            checked.fulfill()
+            return nil
+        }, quietInterval: .zero)
+        announcer.noteLearningLanding(subjectName: "Previous") { _, _ in XCTFail("Stale summary") }
+        mounted = false
+        await fulfillment(of: [checked], timeout: 5)
+    }
+
+    func testNegativeAcknowledgementIsNotARealBaseline() {
+        for previous in [-5, Int.min] {
+            let step = ScreenTimeArrivalTally.blackStoneStep(acknowledged: previous, current: 12)
+            XCTAssertEqual(step.acknowledge, 12)
+            XCTAssertEqual(step.newStones, 0)
+        }
+    }
+
+    func testClosedBoundaryDoesNotWriteAcknowledgementsOrQueueSubjectNames() async throws {
+        let suite = "ScreenTimeArrivalTests-\(UUID().uuidString)"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        AccountScopedLocalState.beginCloudBoundary(standardDefaults: defaults)
+        let announcer = ScreenTimeArrivalAnnouncer(defaults: defaults, quietInterval: .zero)
+        let base = ScreenTimeArrivalAnnouncer.acknowledgedBlackStonesBase
+        let inactive = AccountScopedLocalState.defaultsKey(base: base, defaults: defaults)
+        announcer.noteBlackStoneCount(5, isBound: true) { _, _ in XCTFail("Unbound count") }
+        announcer.noteLearningLanding(subjectName: "Previous") { _, _ in XCTFail("Unbound landing") }
+        XCTAssertNil(defaults.object(forKey: inactive))
+        AccountScopedLocalState.activateLocalOnly(namespace: AccountDataNamespace(), standardDefaults: defaults)
+        let key = AccountScopedLocalState.defaultsKey(base: base, defaults: defaults)
+        defaults.set(Int.min, forKey: key)
+        announcer.noteBlackStoneCount(5, isBound: true) { _, _ in XCTFail("Invalid baseline") }
+        XCTAssertEqual(defaults.integer(forKey: key), 5)
+        let next = expectation(description: "Only the valid increase")
+        announcer.noteBlackStoneCount(6, isBound: true) { text, _ in
+            XCTAssertEqual(text, "スクリーンタイム：黒い石 +1（控えたいアプリ 10分）")
+            next.fulfill()
+        }
+        await fulfillment(of: [next], timeout: 5)
     }
 
     func testTheAnnouncerWaitsForQuietAndIgnoresAnUnboundZero() async throws {

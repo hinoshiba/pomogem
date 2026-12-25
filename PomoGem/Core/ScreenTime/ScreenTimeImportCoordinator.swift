@@ -270,22 +270,52 @@ struct ScreenTimeLegacyEncodingCleanPass: Codable, Equatable {
 /// losing an animation receipt can never lose or create learning time.
 enum ScreenTimeGemDropStore {
     static let maximumCount = 128
-    static func key(defaults: UserDefaults) -> String {
-        AccountScopedLocalState.defaultsKey(base: "screen-time.pending-gem-drops.v1", defaults: defaults)
+    private static func key(defaults: UserDefaults) -> String? {
+        AccountScopedLocalState.activeDefaultsKey(base: "screen-time.pending-gem-drops.v1", defaults: defaults)
     }
+
     static func load(defaults: UserDefaults = .standard) -> [UUID] {
-        Array((defaults.stringArray(forKey: key(defaults: defaults)) ?? [])
-            .compactMap(UUID.init(uuidString:)).prefix(maximumCount))
+        guard let key = key(defaults: defaults) else { return [] }
+        return load(key: key, defaults: defaults)
     }
+
+    private static func load(key: String, defaults: UserDefaults) -> [UUID] {
+        var ids: [UUID] = []
+        for raw in defaults.stringArray(forKey: key) ?? [] {
+            guard let id = UUID(uuidString: raw) else { continue }
+            ids.append(id)
+            if ids.count == maximumCount { break }
+        }
+        return ids
+    }
+
     static func append(_ ids: [UUID], defaults: UserDefaults = .standard) {
+        guard !ids.isEmpty, let key = key(defaults: defaults) else { return }
+        let current = load(key: key, defaults: defaults)
         var seen = Set<UUID>()
-        let values = (load(defaults: defaults) + ids).filter { seen.insert($0).inserted }
-        defaults.set(Array(values.prefix(maximumCount)).map(\.uuidString), forKey: key(defaults: defaults))
+        var values = current.filter { seen.insert($0).inserted }
+        for id in ids {
+            if values.count == maximumCount { break }
+            if seen.insert(id).inserted { values.append(id) }
+        }
+        guard values != current else { return }
+        defaults.set(values.map(\.uuidString), forKey: key)
     }
+
     static func remove(_ id: UUID, defaults: UserDefaults = .standard) {
-        defaults.set(load(defaults: defaults).filter { $0 != id }.map(\.uuidString), forKey: key(defaults: defaults))
+        remove([id], defaults: defaults)
     }
+
+    static func remove(_ ids: Set<UUID>, defaults: UserDefaults = .standard) {
+        guard !ids.isEmpty, let key = key(defaults: defaults) else { return }
+        let current = load(key: key, defaults: defaults)
+        let remaining = current.filter { !ids.contains($0) }
+        guard remaining.count != current.count else { return }
+        defaults.set(remaining.map(\.uuidString), forKey: key)
+    }
+
     static func removeAll(defaults: UserDefaults = .standard) {
-        defaults.removeObject(forKey: key(defaults: defaults))
+        guard let key = key(defaults: defaults) else { return }
+        defaults.removeObject(forKey: key)
     }
 }

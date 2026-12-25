@@ -6462,7 +6462,6 @@ final class JarScene: SKScene, SKPhysicsContactDelegate, ObservableObject {
             // never trap the Int conversion below.
             guard pebble.position.x.isFinite, pebble.position.y.isFinite else { continue }
             let top = min(max(0, pebble.position.y + pebble.radius), size.height)
-            let bottom = min(max(0, pebble.position.y - pebble.radius), size.height)
             let left = min(max(pebble.position.x - pebble.radius, 0), size.width)
             let right = min(max(pebble.position.x + pebble.radius, 0), size.width)
             bodies.append(JarHUDScrimPolicy.Body(

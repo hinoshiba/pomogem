@@ -259,13 +259,19 @@ enum AccountScopedLocalState {
         base: String,
         defaults: UserDefaults = .standard
     ) -> String {
+        activeDefaultsKey(base: base, defaults: defaults) ?? "\(inactiveKeyPrefix).\(base)"
+    }
+
+    /// Use this for work that must stop while the previous account is
+    /// unmounted. Explicit unscoped local mode keeps its legacy keys.
+    static func activeDefaultsKey(
+        base: String,
+        defaults: UserDefaults = .standard
+    ) -> String? {
         if let namespace = activeNamespace(defaults: defaults) {
             return defaultsKey(base: base, namespace: namespace)
         }
-        guard defaults.bool(forKey: cloudBoundaryRequiredKey) else {
-            return base
-        }
-        return "\(inactiveKeyPrefix).\(base)"
+        return defaults.bool(forKey: cloudBoundaryRequiredKey) ? nil : base
     }
 
     static func defaultsKey(

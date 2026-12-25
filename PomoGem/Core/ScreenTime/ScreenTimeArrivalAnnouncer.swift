@@ -20,20 +20,21 @@ final class ScreenTimeArrivalAnnouncer {
     static let acknowledgedBlackStonesBase = "screen-time.acknowledged-black-stones"
 
     private var learning = ScreenTimeArrivalTally()
+    private var pendingKey: String?
     private var flushTask: Task<Void, Never>?
     private let defaults: UserDefaults
-    private let acknowledgedKey: () -> String
+    private let acknowledgedKey: () -> String?
     private let quietInterval: Duration
 
     init(
         defaults: UserDefaults = .standard,
-        acknowledgedKey: @escaping () -> String = {
-            AccountScopedLocalState.defaultsKey(base: ScreenTimeArrivalAnnouncer.acknowledgedBlackStonesBase)
-        },
+        acknowledgedKey: (() -> String?)? = nil,
         quietInterval: Duration = ScreenTimeArrivalAnnouncer.defaultQuietInterval
     ) {
         self.defaults = defaults
-        self.acknowledgedKey = acknowledgedKey
+        self.acknowledgedKey = acknowledgedKey ?? {
+            AccountScopedLocalState.activeDefaultsKey(base: Self.acknowledgedBlackStonesBase, defaults: defaults)
+        }
         self.quietInterval = quietInterval
     }
 
@@ -45,8 +46,9 @@ final class ScreenTimeArrivalAnnouncer {
         displayName: String? = nil,
         announce: @escaping (String, String) -> Void
     ) {
+        guard let key = activeKey() else { return }
         learning.addLearning(subjectID: subjectID, subjectName: subjectName, displayName: displayName)
-        scheduleFlush(announce)
+        scheduleFlush(for: key, announce: announce)
     }
 
     /// Home saw this black-stone count (on appearing, or when it changed).
@@ -56,23 +58,31 @@ final class ScreenTimeArrivalAnnouncer {
     /// ignored: remembering that 0 would announce every existing stone again
     /// at the next launch.
     func noteBlackStoneCount(_ count: Int, isBound: Bool, announce: @escaping (String, String) -> Void) {
-        guard isBound else { return }
-        let key = acknowledgedKey()
+        guard isBound, let key = activeKey() else { return }
         let stored = defaults.object(forKey: key) as? Int
         let step = ScreenTimeArrivalTally.blackStoneStep(acknowledged: stored, current: count)
         if stored != step.acknowledge { defaults.set(step.acknowledge, forKey: key) }
         guard step.newStones > 0 else { return }
         learning.addBlackStones(step.newStones)
-        scheduleFlush(announce)
+        scheduleFlush(for: key, announce: announce)
     }
 
     func cancel() {
         flushTask?.cancel()
         flushTask = nil
+        pendingKey = nil
+        learning = ScreenTimeArrivalTally()
     }
 
-    private func scheduleFlush(_ announce: @escaping (String, String) -> Void) {
+    private func activeKey() -> String? {
+        let key = acknowledgedKey()
+        if let pendingKey, pendingKey != key { cancel() }
+        return key
+    }
+
+    private func scheduleFlush(for key: String, announce: @escaping (String, String) -> Void) {
         flushTask?.cancel()
+        pendingKey = key
         let quietInterval = quietInterval
         flushTask = Task { @MainActor [weak self] in
             try? await Task.sleep(for: quietInterval)
@@ -80,7 +90,10 @@ final class ScreenTimeArrivalAnnouncer {
             let tally = self.learning
             self.learning = ScreenTimeArrivalTally()
             self.flushTask = nil
-            guard let message = tally.message else { return }
+            self.pendingKey = nil
+            // A switch can happen during the quiet interval even if the new
+            // account has no arrivals to trigger another call to activeKey().
+            guard self.acknowledgedKey() == key, let message = tally.message else { return }
             announce(message, "hourglass")
         }
     }
@@ -121,7 +134,7 @@ struct ScreenTimeArrivalTally: Equatable {
     /// `acknowledge` is what to remember; `newStones` is what to announce.
     static func blackStoneStep(acknowledged: Int?, current: Int) -> (newStones: Int, acknowledge: Int) {
         let current = max(0, current)
-        guard let acknowledged, current > acknowledged else { return (0, current) }
+        guard let acknowledged, acknowledged >= 0, current > acknowledged else { return (0, current) }
         return (current - acknowledged, current)
     }
 

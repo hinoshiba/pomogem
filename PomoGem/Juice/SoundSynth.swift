@@ -758,14 +758,14 @@ final class SoundSynth {
         output: SoundSynthOutput,
         audioQueue: DispatchQueue,
         idleLinger: TimeInterval,
-        scheduleIdleCheck: @escaping IdleCheckScheduler = SoundSynth.mainQueueIdleCheckScheduler,
+        scheduleIdleCheck: IdleCheckScheduler? = nil,
         observesApplicationLifecycle: Bool,
         renderAlarm: @escaping AlarmRenderer = { AlarmSoundLibrary.render($0, legacyChime: $1) }
     ) {
         self.output = output
         self.audioQueue = audioQueue
         self.idleLinger = max(idleLinger, 0)
-        self.scheduleIdleCheck = scheduleIdleCheck
+        self.scheduleIdleCheck = scheduleIdleCheck ?? Self.mainQueueIdleCheckScheduler
         self.observesApplicationLifecycle = observesApplicationLifecycle
         self.renderAlarm = renderAlarm
         voiceBusyUntilUptime = Array(
