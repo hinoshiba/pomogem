@@ -94,9 +94,7 @@ final class ScreenTimeStore {
     /// read-only diagnostics mirror.
     var ledgerExists: Bool {
         guard let directory else { return false }
-        return FileManager.default.fileExists(
-            atPath: directory.appendingPathComponent("ledger.json").path
-        )
+        return ScreenTimeFiles.exists(directory.appendingPathComponent("ledger.json"))
     }
 
     /// Complete app erasure also owns this App Group. Keep both stable locks
@@ -119,10 +117,8 @@ final class ScreenTimeStore {
     /// blocks in flock waiting for it is killed for running too long.
     func withMonitoringLock<T>(timeout: TimeInterval? = nil, _ operation: () throws -> T) throws -> T {
         guard let directory else { throw ScreenTimeError.unavailable }
-        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
-        let path = directory.appendingPathComponent("monitoring.lock").path
-        let descriptor = open(path, O_CREAT | O_RDWR, S_IRUSR | S_IWUSR)
-        guard descriptor >= 0 else { throw ScreenTimeError.unavailable }
+        try ScreenTimeFiles.prepare(directory)
+        let descriptor = try ScreenTimeFiles.openLock(directory.appendingPathComponent("monitoring.lock"))
         defer { close(descriptor) }
         var limit = timeout
         if let remaining = callbackWait?.remaining {
@@ -173,41 +169,114 @@ final class ScreenTimeStore {
         _ operation: (inout ScreenTimeState, Bool) throws -> (result: T, write: Write)
     ) throws -> T {
         guard let directory else { throw ScreenTimeError.unavailable }
-        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
-        // Exclude opaque Family Controls tokens and the ledger from cloud backups.
-        var localDirectory = directory
-        var values = URLResourceValues()
-        values.isExcludedFromBackup = true
-        try localDirectory.setResourceValues(values)
-        let lockPath = directory.appendingPathComponent("ledger.lock").path
-        let descriptor = open(lockPath, O_CREAT | O_RDWR, S_IRUSR | S_IWUSR)
-        guard descriptor >= 0 else { throw ScreenTimeError.unavailable }
+        try ScreenTimeFiles.prepare(directory)
+        let descriptor = try ScreenTimeFiles.openLock(directory.appendingPathComponent("ledger.lock"))
         defer { close(descriptor) }
         try Self.lockExclusively(descriptor, timeout: callbackWait?.remaining)
         defer { flock(descriptor, LOCK_UN) }
         let url = directory.appendingPathComponent("ledger.json")
         var state: ScreenTimeState
-        let exists = !discardingExisting && FileManager.default.fileExists(atPath: url.path)
-        if exists {
+        let data = discardingExisting ? nil : try ScreenTimeFiles.read(url)
+        if let data {
             do {
-                state = try JSONDecoder().decode(ScreenTimeState.self, from: Data(contentsOf: url))
+                state = try JSONDecoder().decode(ScreenTimeState.self, from: data)
                 guard state.isValid else { throw ScreenTimeError.corruptedState }
             } catch { throw ScreenTimeError.corruptedState }
         } else {
             state = ScreenTimeState()
         }
-        let (result, write) = try operation(&state, exists)
+        let (result, write) = try operation(&state, data != nil)
         if write != .none {
             do {
                 guard state.isValid else { throw ScreenTimeError.corruptedState }
-                try JSONEncoder().encode(state).write(
-                    to: url, options: [.atomic, .completeFileProtectionUntilFirstUserAuthentication]
-                )
+                try ScreenTimeFiles.write(JSONEncoder().encode(state), to: url)
             } catch {
                 // Never turn a diagnostic-only write into an award or a retry.
                 if write == .required { throw error }
             }
         }
         return result
+    }
+}
+
+/// Only the app and monitor share this local folder. Treat a missing record
+/// separately from a failed read. Never wait for a special file, follow a
+/// redirected lock, or recursively delete an unexpected directory.
+enum ScreenTimeFiles {
+    private static func metadata(_ url: URL) throws -> stat? {
+        var info = stat()
+        if lstat(url.path, &info) == 0 { return info }
+        if errno == ENOENT { return nil }
+        throw ScreenTimeError.unavailable
+    }
+
+    private static func hasDirectory(_ url: URL) throws -> Bool {
+        guard let info = try metadata(url) else { return false }
+        guard info.st_mode & S_IFMT == S_IFDIR else { throw ScreenTimeError.unavailable }
+        return true
+    }
+
+    static func prepare(_ directory: URL) throws {
+        if try !hasDirectory(directory) {
+            try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+            guard try hasDirectory(directory) else { throw ScreenTimeError.unavailable }
+        }
+        var local = directory
+        local.removeAllCachedResourceValues()
+        if try local.resourceValues(forKeys: [.isExcludedFromBackupKey]).isExcludedFromBackup != true {
+            var values = URLResourceValues()
+            values.isExcludedFromBackup = true
+            try local.setResourceValues(values)
+        }
+    }
+
+    static func exists(_ url: URL) -> Bool {
+        // Advisory only. A read or write always checks the file for itself.
+        guard (try? hasDirectory(url.deletingLastPathComponent())) == true else { return false }
+        return (try? metadata(url)) != nil
+    }
+
+    static func openLock(_ url: URL) throws -> Int32 {
+        let fd = open(url.path, O_CREAT | O_RDWR | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK, S_IRUSR | S_IWUSR)
+        guard fd >= 0 else { throw ScreenTimeError.unavailable }
+        var info = stat()
+        guard fstat(fd, &info) == 0, info.st_mode & S_IFMT == S_IFREG, info.st_nlink == 1 else {
+            close(fd)
+            throw ScreenTimeError.unavailable
+        }
+        return fd
+    }
+
+    static func read(_ url: URL) throws -> Data? {
+        guard try hasDirectory(url.deletingLastPathComponent()) else { return nil }
+        let fd = open(url.path, O_RDONLY | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK)
+        guard fd >= 0 else {
+            if errno == ENOENT { return nil }
+            throw ScreenTimeError.corruptedState
+        }
+        defer { close(fd) }
+        // An unlocked reader may already hold the old inode across an atomic
+        // replacement. It still has a complete snapshot with zero links.
+        var info = stat()
+        guard fstat(fd, &info) == 0, info.st_mode & S_IFMT == S_IFREG, info.st_nlink <= 1 else {
+            throw ScreenTimeError.corruptedState
+        }
+        let handle = FileHandle(fileDescriptor: fd, closeOnDealloc: false)
+        return try handle.readToEnd() ?? Data()
+    }
+
+    static func write(_ data: Data, to url: URL) throws {
+        guard try hasDirectory(url.deletingLastPathComponent()) else { throw ScreenTimeError.unavailable }
+        if let info = try metadata(url) {
+            guard info.st_mode & S_IFMT == S_IFREG, info.st_nlink == 1 else {
+                throw ScreenTimeError.unavailable
+            }
+        }
+        try data.write(to: url, options: [.atomic, .completeFileProtectionUntilFirstUserAuthentication])
+    }
+
+    static func remove(_ url: URL) throws {
+        guard try hasDirectory(url.deletingLastPathComponent()) else { return }
+        guard unlink(url.path) == 0 || errno == ENOENT else { throw ScreenTimeError.unavailable }
     }
 }

@@ -495,7 +495,10 @@ class ArchiveMetadataTopologyTests(unittest.TestCase):
             for key, reason in (("NSPrivacyAccessedAPICategoryFileTimestamp", "C617.1"),
                                 ("NSPrivacyAccessedAPICategorySystemBootTime", "35F9.1"),
                                 ("NSPrivacyAccessedAPICategoryUserDefaults", "CA92.1"))]}
-        monitor_privacy = dict(privacy)
+        monitor_privacy = privacy | {"NSPrivacyAccessedAPITypes": [{
+            "NSPrivacyAccessedAPIType": "NSPrivacyAccessedAPICategoryFileTimestamp",
+            "NSPrivacyAccessedAPITypeReasons": ["C617.1"],
+        }]}
         del monitor_privacy["NSPrivacyTrackingDomains"]
         archive = {"ArchiveVersion": 2, "Name": "PomoGem", "SchemeName": "PomoGem",
                    "ApplicationProperties": {"ApplicationPath": "Applications/PomoGem.app", "Architectures": ["arm64"],
@@ -535,6 +538,9 @@ class ArchiveMetadataTopologyTests(unittest.TestCase):
             lambda values, app, monitor: values[monitor / "Info.plist"]["NSExtension"].update(
                 NSExtensionPointIdentifier="com.apple.widgetkit-extension"),
             lambda values, app, monitor: values[monitor / "PrivacyInfo.xcprivacy"].update(NSPrivacyTracking=True),
+            lambda values, app, monitor: values[monitor / "PrivacyInfo.xcprivacy"].update(NSPrivacyAccessedAPITypes=[]),
+            lambda values, app, monitor: values[monitor / "PrivacyInfo.xcprivacy"]["NSPrivacyAccessedAPITypes"][0].update(
+                NSPrivacyAccessedAPITypeReasons=["unexpected"]),
             lambda values, app, monitor: values[monitor / "PrivacyInfo.xcprivacy"].update(
                 NSPrivacyCollectedDataTypes=[{"NSPrivacyCollectedDataType": "unexpected"}]),
             lambda values, app, monitor: (app / "PlugIns/Unexpected.appex").mkdir(),

@@ -1,3 +1,4 @@
+import Darwin
 import DeviceActivity
 import FamilyControls
 import Foundation
@@ -387,6 +388,69 @@ final class ScreenTimeMonitoringTests: XCTestCase {
             _ = try? waiting.withMonitoringLock(timeout: 1) { entered = true }
         }
         XCTAssertTrue(entered)
+    }
+
+    func testLedgerRejectsRedirectedAndSpecialFilesInsteadOfStartingOver() throws {
+        let manager = FileManager.default
+        let root = manager.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? manager.removeItem(at: root) }
+        let store = ScreenTimeStore(directory: root)
+        let directory = try XCTUnwrap(store.directoryURL)
+        try store.update { $0 = makeState() }
+        let file = directory.appendingPathComponent("ledger.json")
+        let other = root.appendingPathComponent("other.json")
+        try manager.moveItem(at: file, to: other)
+        let original = try Data(contentsOf: other)
+
+        for candidate in [other, root.appendingPathComponent("missing")] {
+            try manager.createSymbolicLink(at: file, withDestinationURL: candidate)
+            XCTAssertThrowsError(try store.snapshot())
+            XCTAssertThrowsError(try store.update { _ in XCTFail("A link is not an empty ledger") })
+            XCTAssertThrowsError(try store.eraseAllData(stoppingMonitoring: {}))
+            XCTAssertEqual(try manager.destinationOfSymbolicLink(atPath: file.path), candidate.path)
+            try manager.removeItem(at: file)
+        }
+        try manager.linkItem(at: other, to: file)
+        XCTAssertThrowsError(try store.snapshot())
+        try manager.removeItem(at: file)
+        XCTAssertEqual(mkfifo(file.path, S_IRUSR | S_IWUSR), 0)
+        XCTAssertThrowsError(try store.forCallback(lockTimeout: 0).snapshot())
+        try manager.removeItem(at: file)
+        XCTAssertEqual(try Data(contentsOf: other), original)
+        try manager.moveItem(at: other, to: file)
+        XCTAssertEqual(try store.snapshot().contextKey, "test-owner")
+    }
+
+    func testScreenTimeFolderAndStableLocksDoNotFollowLinks() throws {
+        let manager = FileManager.default
+        let root = manager.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? manager.removeItem(at: root) }
+        let alternate = root.appendingPathComponent("other")
+        try manager.createDirectory(at: alternate, withIntermediateDirectories: true)
+        let store = ScreenTimeStore(directory: root)
+        let directory = try XCTUnwrap(store.directoryURL)
+        let records = FocusShieldRecordStore(directory: directory)
+        try manager.createSymbolicLink(at: directory, withDestinationURL: alternate)
+        XCTAssertThrowsError(try store.snapshot())
+        XCTAssertThrowsError(try store.withMonitoringLock(timeout: 0) {})
+        XCTAssertThrowsError(try records.update(timeout: 0) { _ in XCTFail("Unexpected record") })
+        XCTAssertThrowsError(try records.remove(timeout: 0))
+        try manager.removeItem(at: directory)
+        try manager.createDirectory(at: directory, withIntermediateDirectories: false)
+
+        for name in ["ledger", "monitoring", "focus-shield"] {
+            let file = directory.appendingPathComponent(name + ".lock")
+            try manager.createSymbolicLink(at: file, withDestinationURL: alternate.appendingPathComponent(name))
+            switch name {
+            case "ledger": XCTAssertThrowsError(try store.snapshot())
+            case "monitoring": XCTAssertThrowsError(try store.withMonitoringLock(timeout: 0) {})
+            default: XCTAssertThrowsError(try records.remove(timeout: 0))
+            }
+            try manager.removeItem(at: file)
+        }
+        XCTAssertTrue(try manager.contentsOfDirectory(atPath: alternate.path).isEmpty)
+        XCTAssertNoThrow(try store.withMonitoringLock(timeout: 0) { try store.update { $0 = makeState() } })
+        XCTAssertNoThrow(try records.remove(timeout: 0))
     }
 
     func testMissingAppGroupFailsClosedAndCorruptionIsNeverOverwritten() throws {

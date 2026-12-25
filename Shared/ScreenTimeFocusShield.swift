@@ -177,7 +177,7 @@ final class FocusShieldRecordStore {
     /// the shield never reach the framework.
     var exists: Bool {
         guard let recordURL else { return false }
-        return FileManager.default.fileExists(atPath: recordURL.path)
+        return ScreenTimeFiles.exists(recordURL)
     }
 
     /// An unlocked read. Safe because every write replaces the file
@@ -185,9 +185,9 @@ final class FocusShieldRecordStore {
     /// one that cannot be decoded or holds non-finite dates.
     func load() throws -> FocusShieldRecord? {
         guard let recordURL else { throw ScreenTimeError.unavailable }
-        guard FileManager.default.fileExists(atPath: recordURL.path) else { return nil }
         do {
-            let record = try JSONDecoder().decode(FocusShieldRecord.self, from: Data(contentsOf: recordURL))
+            guard let data = try ScreenTimeFiles.read(recordURL) else { return nil }
+            let record = try JSONDecoder().decode(FocusShieldRecord.self, from: data)
             guard record.isValid else { throw ScreenTimeError.corruptedState }
             return record
         } catch {
@@ -208,34 +208,27 @@ final class FocusShieldRecordStore {
         }
     }
 
-    /// Removes the record whatever it holds, readable or not.
+    /// With no App Group there was never a record. Other failures must reach
+    /// the caller even if the path is inaccessible to a preliminary check.
     func remove(timeout: TimeInterval?) throws {
+        guard directory != nil else { return }
         try withLock(timeout: timeout) { try write(nil) }
     }
 
     private func write(_ record: FocusShieldRecord?) throws {
         guard let recordURL else { throw ScreenTimeError.unavailable }
         guard let record else {
-            if FileManager.default.fileExists(atPath: recordURL.path) {
-                try FileManager.default.removeItem(at: recordURL)
-            }
+            try ScreenTimeFiles.remove(recordURL)
             return
         }
         guard record.isValid else { throw ScreenTimeError.corruptedState }
-        try JSONEncoder().encode(record).write(
-            to: recordURL, options: [.atomic, .completeFileProtectionUntilFirstUserAuthentication])
+        try ScreenTimeFiles.write(JSONEncoder().encode(record), to: recordURL)
     }
 
     private func withLock<T>(timeout: TimeInterval?, _ operation: () throws -> T) throws -> T {
         guard let directory else { throw ScreenTimeError.unavailable }
-        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
-        var localDirectory = directory
-        var values = URLResourceValues()
-        values.isExcludedFromBackup = true
-        try localDirectory.setResourceValues(values)
-        let path = directory.appendingPathComponent("focus-shield.lock").path
-        let descriptor = open(path, O_CREAT | O_RDWR, S_IRUSR | S_IWUSR)
-        guard descriptor >= 0 else { throw ScreenTimeError.unavailable }
+        try ScreenTimeFiles.prepare(directory)
+        let descriptor = try ScreenTimeFiles.openLock(directory.appendingPathComponent("focus-shield.lock"))
         defer { close(descriptor) }
         try ScreenTimeStore.lockExclusively(descriptor, timeout: timeout)
         defer { flock(descriptor, LOCK_UN) }
@@ -638,13 +631,8 @@ final class FocusShieldEngine: @unchecked Sendable {
     func eraseAll() throws {
         settings.clear()
         stopFailsafe()
-        do {
-            // Longer than an ordinary pass: deletion must not fail because
-            // the extension was mid-callback.
-            try records.remove(timeout: lockTimeout.map { max($0, FocusShieldPolicy.extensionLockTimeout + 2) })
-        } catch ScreenTimeError.unavailable where !records.exists {
-            // No App Group: there was never a record to remove.
-        }
+        // Allow a running extension callback extra time to finish.
+        try records.remove(timeout: lockTimeout.map { max($0, FocusShieldPolicy.extensionLockTimeout + 2) })
         ScreenTimeLog.monitoring.notice("focus-shield cleared reason=erased")
     }
 

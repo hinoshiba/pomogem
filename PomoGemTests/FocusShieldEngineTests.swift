@@ -561,6 +561,42 @@ final class FocusShieldEngineTests: XCTestCase {
         XCTAssertEqual(fixture.center.stopped, [[FocusShieldPolicy.activityName.rawValue]])
     }
 
+    func testErasureCannotDeleteAnUnexpectedFolderOrItsContents() throws {
+        let fixture = makeEngine()
+        let file = fixture.directory.appendingPathComponent("focus-shield.json")
+        try FileManager.default.createDirectory(at: file, withIntermediateDirectories: true)
+        let child = file.appendingPathComponent("unrelated")
+        let payload = Data("keep".utf8)
+        try payload.write(to: child)
+        XCTAssertThrowsError(try fixture.engine.records.load())
+        XCTAssertThrowsError(try fixture.engine.eraseAll())
+        XCTAssertEqual(fixture.settings.clearCount, 1)
+        XCTAssertEqual(try Data(contentsOf: child), payload)
+    }
+
+    func testUnreadableShieldLinkCanBeClearedWithoutReadingOrDeletingItsTarget() throws {
+        let fixture = makeEngine()
+        let manager = FileManager.default
+        try manager.createDirectory(at: fixture.directory, withIntermediateDirectories: true)
+        let file = fixture.directory.appendingPathComponent("focus-shield.json")
+        let other = fixture.directory.appendingPathComponent("other.json")
+        let record = FocusShieldRecord(active: true, sessionID: UUID(),
+                                       deadline: now.addingTimeInterval(1_560), appliedAt: now)
+        let original = try JSONEncoder().encode(record)
+        try original.write(to: other)
+        for destination in [other, fixture.directory.appendingPathComponent("missing")] {
+            try manager.createSymbolicLink(at: file, withDestinationURL: destination)
+            XCTAssertTrue(fixture.engine.records.exists)
+            XCTAssertThrowsError(try fixture.engine.records.load())
+            XCTAssertEqual(fixture.engine.sweepExpired(now: now), .cleared)
+            XCTAssertFalse(fixture.engine.records.exists)
+            XCTAssertEqual(try Data(contentsOf: other), original)
+        }
+        XCTAssertEqual(fixture.settings.clearCount, 2)
+        try fixture.engine.records.update(timeout: 0) { $0 = record }
+        XCTAssertEqual(try fixture.engine.records.load(), record)
+    }
+
     func testCompleteDeletionClearsTheStoreStopsTheFailsafeAndRemovesTheRecord() throws {
         let fixture = makeEngine()
         _ = try fixture.engine.apply(sessionID: UUID(), deadline: now.addingTimeInterval(1_560),
