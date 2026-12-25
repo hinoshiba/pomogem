@@ -80,19 +80,24 @@ enum GemShowcaseUITestFixture {
     }
 
     static var modeForCurrentProcess: Mode? {
-        guard LocalPreviewLaunchPolicy.isUITestModeForCurrentProcess,
-              LocalPreviewLaunchPolicy.persistenceModeForCurrentProcess == .inMemoryPreview,
-              let value = ProcessInfo.processInfo.environment[environmentKey]
+        mode(environment: ProcessInfo.processInfo.environment)
+    }
+
+    private static func mode(environment: [String: String]) -> Mode? {
+        guard LocalPreviewLaunchPolicy.isUITestMode(environment: environment, isDebugBuild: true),
+              LocalPreviewLaunchPolicy.persistenceMode(
+                  environment: environment, isDebugBuild: true, isSimulator: true
+              ) == .inMemoryPreview,
+              let value = environment[environmentKey]
         else { return nil }
         return Mode(rawValue: value)
     }
 
     static var showsGalleryForCurrentProcess: Bool {
-        modeForCurrentProcess == .gallery
-            || modeForCurrentProcess == .stress
-            || modeForCurrentProcess == .worstcase
-            || modeForCurrentProcess == .fusionfx
-            || modeForCurrentProcess == .palette
+        switch modeForCurrentProcess {
+        case .gallery, .stress, .worstcase, .fusionfx, .palette: true
+        default: false
+        }
     }
 
     /// Two completed time units arriving before the first sheet is closed.
@@ -124,8 +129,8 @@ enum GemShowcaseUITestFixture {
     /// violet gems like the owner's mood image.
     private static let subjectCycle = [0, 1, 4, 0, 2, 1, 0, 3, 4, 0, 1, 2, 0, 4, 1]
 
-    private static var sessionCount: Int? {
-        switch modeForCurrentProcess {
+    private static func sessionCount(for mode: Mode, environment: [String: String]) -> Int? {
+        switch mode {
         case .first: 1
         case .home: 15
         case .midload: 39
@@ -137,8 +142,8 @@ enum GemShowcaseUITestFixture {
         case .timeLong: 5
         case .heavy: 1_004
         case .veteran: 10_006
-        case .edge: edgeGrams / Constants.Mass.measuredPebbleGrams
-        case .gallery, .stress, .worstcase, .fusionfx, .palette, nil: nil
+        case .edge: edgeGrams(environment: environment) / Constants.Mass.measuredPebbleGrams
+        case .gallery, .stress, .worstcase, .fusionfx, .palette: nil
         }
     }
 
@@ -146,15 +151,15 @@ enum GemShowcaseUITestFixture {
     /// whole-minute duration and matching grams (`StudySessionIntegrityPolicy`),
     /// so only whole 250 g fixture gems can contribute to the Home readout.
     static let edgeGramsEnvironmentKey = "POMOGEM_UI_TEST_EDGE_GRAMS"
-    private static var edgeGrams: Int {
-        let value = ProcessInfo.processInfo.environment[edgeGramsEnvironmentKey].flatMap(Int.init) ?? 5_750
+    private static func edgeGrams(environment: [String: String]) -> Int {
+        let value = environment[edgeGramsEnvironmentKey].flatMap(Int.init) ?? 5_750
         let unit = Constants.Mass.measuredPebbleGrams
         return min(max(unit, value), 1_000_000) / unit * unit
     }
 
     /// Seconds of the fixture's `index`th session.
-    private static func sessionSeconds(index: Int) -> Int {
-        switch modeForCurrentProcess {
+    private static func sessionSeconds(index: Int, mode: Mode) -> Int {
+        switch mode {
         case .corecard where index < 4:
             return 3_000
         case .timeShort:
@@ -168,8 +173,17 @@ enum GemShowcaseUITestFixture {
 
     /// Inserts completed sessions into the in-memory preview store once.
     @MainActor
-    static func seedIfNeeded(context: ModelContext) throws {
-        guard let count = sessionCount else { return }
+    static func seedIfNeeded(
+        context: ModelContext,
+        environment: [String: String] = ProcessInfo.processInfo.environment
+    ) throws {
+        // Resolve launch flags once per seed. Check the actual store too:
+        // a misrouted preview must never populate a persistent container.
+        guard let mode = mode(environment: environment),
+              let count = sessionCount(for: mode, environment: environment),
+              !context.container.configurations.isEmpty,
+              context.container.configurations.allSatisfy(\.isStoredInMemoryOnly)
+        else { return }
         var existingSessions = FetchDescriptor<StudySession>()
         existingSessions.fetchLimit = 1
         guard try context.fetch(existingSessions).isEmpty else { return }
@@ -203,29 +217,42 @@ enum GemShowcaseUITestFixture {
         // the jar opens settled (no celebration sheet) and screenshots are
         // reproducible. `home`: ×10 + 5 loose. `tiers`: ×100 + ×10 + 7 loose.
         let fanIn = Constants.Jar.aggregateFanIn
-        let bakedCount = modeForCurrentProcess == .first ? 0 : (count / fanIn) * fanIn
-        var planned: [(id: UUID, subject: Subject, start: Date, end: Date)] = []
+        let bakedCount = mode == .first ? 0 : (count / fanIn) * fanIn
+        var planned: [(id: UUID, subject: Subject, start: Date, end: Date, grams: Int)] = []
+        planned.reserveCapacity(count)
+        var sessionsBySubject = Array(repeating: [StudySession](), count: subjects.count)
         for index in 0 ..< count {
-            let subject = subjects[subjectCycle[index % subjectCycle.count] % subjects.count]
+            let subjectIndex = subjectCycle[index % subjectCycle.count] % subjects.count
+            let subject = subjects[subjectIndex]
             let endAt = end.addingTimeInterval(-Double(count - index) * 5_400)
             // `corecard`: the first four are 50-minute gems.
-            let seconds = sessionSeconds(index: index)
-            planned.append((sessionID(index: index), subject, endAt.addingTimeInterval(-Double(seconds)), endAt))
-            context.insert(StudySession(
-                id: sessionID(index: index),
-                subject: subject,
-                startAt: endAt.addingTimeInterval(-Double(seconds)),
+            let seconds = sessionSeconds(index: index, mode: mode)
+            let id = sessionID(index: index)
+            let startAt = endAt.addingTimeInterval(-Double(seconds))
+            let grams = seconds / 6
+            planned.append((id, subject, startAt, endAt, grams))
+            let session = StudySession(
+                id: id,
+                startAt: startAt,
                 endAt: endAt,
                 seconds: seconds,
                 source: .timer,
                 pebbleKind: .normal,
-                grams: seconds / 6,
+                grams: grams,
                 deviceDayKey: "gem-showcase-\(index / 4)",
                 isBaked: index < bakedCount,
                 subjectNameSnapshot: subject.name,
                 subjectColorHexSnapshot: subject.colorHex,
                 subjectIDSnapshot: subject.id
-            ))
+            )
+            context.insert(session)
+            sessionsBySubject[subjectIndex].append(session)
+        }
+        // No sessions existed when the fixture started. Link each subject
+        // once so that SwiftData can set the inverse without growing a
+        // relationship array one row at a time.
+        for (index, sessions) in sessionsBySubject.enumerated() where !sessions.isEmpty {
+            subjects[index].studySessions = sessions
         }
 
         func mixes(_ range: Range<Int>) -> (String, String) {
@@ -275,7 +302,7 @@ enum GemShowcaseUITestFixture {
                     level: level,
                     pebbleCount: size,
                     childAggregateCount: level == 1 ? 0 : fanIn,
-                    grams: range.reduce(0) { $0 + sessionSeconds(index: $1) / 6 },
+                    grams: range.reduce(0) { $0 + planned[$1].grams },
                     measuredPebbleCount: size,
                     colorMixJSON: colorMix,
                     subjectMixJSON: subjectMix,
@@ -289,7 +316,7 @@ enum GemShowcaseUITestFixture {
                 ))
             }
         }
-        if modeForCurrentProcess == .tiers, let subject = subjects.first {
+        if mode == .tiers, let subject = subjects.first {
             context.insert(AchievementStone(
                 id: UUID(uuidString: "6E4D5348-4F57-4341-5345-000000000A01")!,
                 subject: subject,

@@ -28,6 +28,77 @@ final class SeedDataTests: XCTestCase {
         return try ModelContainer(for: schema, configurations: [configuration])
     }
 
+#if DEBUG && targetEnvironment(simulator)
+    private var showcaseEnvironment: [String: String] {
+        [
+            LocalPreviewLaunchPolicy.environmentKey: "1",
+            LocalPreviewLaunchPolicy.uiTestEnvironmentKey: "1",
+            GemShowcaseUITestFixture.environmentKey: "tiers"
+        ]
+    }
+
+    func testShowcaseSeedRetainsSubjectsAndAggregatesWhenReopened() throws {
+        let container = try makeContainer()
+        try SeedData.bootstrap(context: container.mainContext)
+        for _ in 0 ..< 2 {
+            try GemShowcaseUITestFixture.seedIfNeeded(
+                context: ModelContext(container), environment: showcaseEnvironment
+            )
+        }
+
+        let reader = ModelContext(container)
+        let subjects = try reader.fetch(FetchDescriptor<Subject>())
+        XCTAssertEqual(subjects.count, SeedData.subjects.count)
+        let sessions = try reader.fetch(FetchDescriptor<StudySession>())
+        XCTAssertEqual(sessions.count, 117)
+        XCTAssertEqual(sessions.filter(\.isBaked).count, 110)
+        var linked = Set<UUID>()
+        for subject in subjects {
+            let records = try XCTUnwrap(subject.studySessions)
+            XCTAssertFalse(records.isEmpty)
+            for record in records {
+                XCTAssertTrue(linked.insert(record.id).inserted)
+                XCTAssertTrue(record.subject === subject)
+                XCTAssertEqual(record.subjectIDSnapshot, subject.id)
+                XCTAssertEqual(record.subjectNameSnapshot, subject.name)
+                XCTAssertEqual(record.subjectColorHexSnapshot, subject.colorHex)
+            }
+        }
+        XCTAssertEqual(linked, Set(sessions.map(\.id)))
+        let groups = try reader.fetch(FetchDescriptor<AggregatePebble>())
+        XCTAssertEqual(groups.filter { $0.level == 1 }.map(\.grams), Array(repeating: 2_500, count: 11))
+        XCTAssertEqual(groups.filter { $0.level == 2 }.map(\.grams), [25_000])
+        XCTAssertEqual(try reader.fetchCount(FetchDescriptor<AchievementStone>()), 1)
+    }
+
+    func testShowcaseRequiresBothFlagsAndAnInMemoryStore() throws {
+        let memory = try makeContainer()
+        for missing in showcaseEnvironment.keys {
+            var environment = showcaseEnvironment
+            environment.removeValue(forKey: missing)
+            try GemShowcaseUITestFixture.seedIfNeeded(
+                context: memory.mainContext, environment: environment
+            )
+        }
+        XCTAssertFalse(memory.mainContext.hasChanges)
+        XCTAssertEqual(try memory.mainContext.fetchCount(FetchDescriptor<Subject>()), 0)
+
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let config = ModelConfiguration(
+            schema: memory.schema,
+            url: directory.appendingPathComponent("preview-test.store"),
+            cloudKitDatabase: .none
+        )
+        let disk = try ModelContainer(for: memory.schema, configurations: [config])
+        try GemShowcaseUITestFixture.seedIfNeeded(context: disk.mainContext, environment: showcaseEnvironment)
+        XCTAssertFalse(disk.mainContext.hasChanges)
+        XCTAssertEqual(try disk.mainContext.fetchCount(FetchDescriptor<Subject>()), 0)
+        XCTAssertEqual(try disk.mainContext.fetchCount(FetchDescriptor<StudySession>()), 0)
+    }
+#endif
+
     func testBootstrapIsIdempotentAndDoesNotRestoreDeletedPreset() throws {
         let container = try makeContainer()
         let context = container.mainContext
