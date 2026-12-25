@@ -2685,7 +2685,7 @@ struct JarLifetimeCoreBackdrop: View {
 
     var body: some View {
         GeometryReader { proxy in
-            let jarWidth = max(1, proxy.size.width - Constants.Jar.horizontalMargin * 2)
+            let jarWidth = Constants.Jar.outerWidth(for: proxy.size.width)
             let core = Self.coreDiameter(jarWidth: jarWidth, level: state.coreLevel)
             let orbitCount = state.orbitCount
             let layout = JarLifetimeCoreLayout.resolve(
@@ -3015,7 +3015,7 @@ struct JarLifetimeCoreLabels: View {
         labelBottomLimit: CGFloat?,
         labelHeight: CGFloat
     ) -> JarLifetimeCoreLayout {
-        let jarWidth = max(1, stageSize.width - Constants.Jar.horizontalMargin * 2)
+        let jarWidth = Constants.Jar.outerWidth(for: stageSize.width)
         return JarLifetimeCoreLayout.resolve(
             stageHeight: stageSize.height,
             core: JarLifetimeCoreBackdrop.coreDiameter(jarWidth: jarWidth, level: state.coreLevel),
@@ -3202,7 +3202,7 @@ struct JarLifetimeCoreVessel: View {
 
     var body: some View {
         GeometryReader { proxy in
-            let jarWidth = max(1, proxy.size.width - Constants.Jar.horizontalMargin * 2)
+            let jarWidth = Constants.Jar.outerWidth(for: proxy.size.width)
             let core = JarLifetimeCoreBackdrop.coreDiameter(jarWidth: jarWidth, level: 1)
             let layout = JarLifetimeCoreLayout.resolve(
                 stageHeight: proxy.size.height,

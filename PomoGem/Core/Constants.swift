@@ -77,6 +77,15 @@ enum Constants {
         static let defaultSceneWidth: CGFloat = 390
         static let height: CGFloat = 420
         static let horizontalMargin: CGFloat = 16
+
+        /// Below the default width, split the shortage between the bottle
+        /// and its margins. Keep at least 6 pt per side for the light fade.
+        nonisolated static func outerWidth(for stageWidth: CGFloat) -> CGFloat {
+            let shortage = max(0, defaultSceneWidth - stageWidth)
+            let margin = max(6, horizontalMargin - shortage / 4)
+            return max(1, stageWidth - margin * 2)
+        }
+
         static let wallInset: CGFloat = 12
         static let floorInset: CGFloat = 10
         static let cornerRadius: CGFloat = 26

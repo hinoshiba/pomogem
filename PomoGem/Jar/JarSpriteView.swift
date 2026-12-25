@@ -800,7 +800,7 @@ struct JarSpriteView: View {
         bottomLimit: CGFloat,
         labelBottomLimit: CGFloat
     ) -> (center: CGPoint, radius: CGFloat)? {
-        let jarWidth = max(1, stageSize.width - Constants.Jar.horizontalMargin * 2)
+        let jarWidth = Constants.Jar.outerWidth(for: stageSize.width)
         if let coreState, let coreLayout {
             let core = JarLifetimeCoreBackdrop.coreDiameter(jarWidth: jarWidth, level: coreState.coreLevel)
             return (
@@ -856,7 +856,7 @@ struct JarSpriteView: View {
         themeMarks: Bool,
         effects: JarEffectsIntensity
     ) -> JarShareCore? {
-        let jarWidth = max(1, stageSize.width - Constants.Jar.horizontalMargin * 2)
+        let jarWidth = Constants.Jar.outerWidth(for: stageSize.width)
         if let coreState {
             return JarShareCore(
                 shares: shares,
@@ -1395,7 +1395,7 @@ private struct JarAmbientStage: View {
             // and at most `Constants.Jar.height` tall.
             let jarHeight = min(Constants.Jar.height, max(height, 1))
             let jarBottom = (height + jarHeight) / 2
-            let jarWidth = max(width - Constants.Jar.horizontalMargin * 2, 1)
+            let jarWidth = Constants.Jar.outerWidth(for: width)
 
             ZStack(alignment: .topLeading) {
                 RadialGradient(

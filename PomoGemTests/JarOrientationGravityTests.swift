@@ -17,6 +17,35 @@ import XCTest
 @MainActor
 final class JarOrientationGravityTests: XCTestCase {
 
+    func testCompactWidthsKeepPhysicsAndLightInsideGrowingGlass() {
+        var previousWidth: CGFloat = 0
+        for points in 240...520 {
+            let stage = CGSize(width: CGFloat(points), height: 480)
+            let outer = JarScene.outerJarRect(sceneSize: stage)
+            let inside = JarScene.interiorRect(sceneSize: stage)
+            XCTAssertGreaterThan(outer.width, previousWidth)
+            previousWidth = outer.width
+            XCTAssertEqual(outer.midX, stage.width / 2)
+            XCTAssertEqual(inside.midX, outer.midX)
+            XCTAssertEqual(inside.width, outer.width - 2 * Constants.Jar.wallInset)
+            XCTAssertGreaterThanOrEqual(outer.minX, 6)
+            if stage.width >= Constants.Jar.defaultSceneWidth {
+                XCTAssertEqual(outer.minX, Constants.Jar.horizontalMargin)
+            }
+            let band = JarLightEdgeFade.band(stageSize: stage)
+            XCTAssertGreaterThanOrEqual(band.width, 3)
+            for x in [outer.minX - JarLightEdgeFade.clearance, outer.maxX + JarLightEdgeFade.clearance] {
+                XCTAssertEqual(JarLightEdgeFade.coverage(at: CGPoint(x: x, y: outer.midY), stageSize: stage), 1)
+            }
+        }
+
+        let compact = CGSize(width: 359, height: 360)
+        XCTAssertEqual(JarScene.outerJarRect(sceneSize: compact).width, 342.5)
+        XCTAssertEqual(JarScene.interiorRect(sceneSize: compact).width, 318.5)
+        XCTAssertEqual(Constants.Jar.outerWidth(for: 390), 358)
+        XCTAssertEqual(Constants.Jar.outerWidth(for: 0), 1)
+    }
+
     // MARK: Gravity input
 
     func testEachPoseSetsTheJarsGravityThroughTheReadingPath() {
