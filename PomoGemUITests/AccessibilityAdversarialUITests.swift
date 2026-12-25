@@ -839,7 +839,7 @@ final class AccessibilityAdversarialUITests: XCTestCase {
 
         XCTAssertEqual(
             explanation.label,
-            "結晶は合計時間を表す目盛りです。一回ごとの記録を分割したり、削除したりすることはありません。"
+            "結晶は合計時間の目盛りです。元の記録は「年月」で確認できます。"
         )
     }
 
