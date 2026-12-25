@@ -22,7 +22,7 @@ final class PomoGemDataExporterTests: XCTestCase {
         }
     }
 
-    private func makeContainer() throws -> ModelContainer {
+    private func makeContainer(storeURL: URL? = nil) throws -> ModelContainer {
         let schema = Schema([
             Subject.self,
             StudySession.self,
@@ -38,6 +38,12 @@ final class PomoGemDataExporterTests: XCTestCase {
             RareRewardPendingCommit.self,
             RareRewardLedgerCursor.self
         ])
+        if let storeURL {
+            let configuration = ModelConfiguration(
+                "PomoGemDataExporterTests", schema: schema, url: storeURL, cloudKitDatabase: .none
+            )
+            return try ModelContainer(for: schema, configurations: [configuration])
+        }
         let configuration = ModelConfiguration(
             "PomoGemDataExporterTests",
             schema: schema,
@@ -71,6 +77,7 @@ final class PomoGemDataExporterTests: XCTestCase {
         context.insert(subject)
 
         let sessionCount = PomoGemDataExportPolicy.batchSize * 2 + 8
+        let oversizedName = String(repeating: "冬⛄️", count: 12_000)
         var sessionIDs: [UUID] = []
         for index in 0 ..< sessionCount {
             let id = UUID(uuidString: String(
@@ -106,6 +113,7 @@ final class PomoGemDataExporterTests: XCTestCase {
                 session.seconds = Int.max
                 session.grams = Int.max
             }
+            if index == 100 { session.subjectNameSnapshot = oversizedName }
             context.insert(session)
         }
 
@@ -389,6 +397,7 @@ final class PomoGemDataExporterTests: XCTestCase {
 
         let sessions = try XCTUnwrap(records["studySessions"] as? [[String: Any]])
         XCTAssertEqual(sessions.count, sessionCount)
+        XCTAssertEqual(sessions[100]["subjectNameSnapshot"] as? String, oversizedName)
         XCTAssertEqual(sessions.first?["id"] as? String, sessionIDs.first?.uuidString)
         XCTAssertEqual(sessions.last?["id"] as? String, sessionIDs.last?.uuidString)
         XCTAssertEqual(sessions.first?["subjectID"] as? String, subjectID.uuidString)
@@ -573,6 +582,131 @@ final class PomoGemDataExporterTests: XCTestCase {
         XCTAssertEqual(privateRow.subjectNameSnapshot, "PRIVATE_USAGE_SNAPSHOT")
         XCTAssertEqual(safe.grams, 99_999, "The external projection must not rewrite personal totals")
         XCTAssertEqual(safeLegacy.heightPt, 99_999)
+    }
+
+    func testExportKeepsPublicSummariesOrderedAcrossMissingPrivateAndLargeMemberships() async throws {
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        try await checkPublicSummaries(in: makeContainer())
+        try await checkPublicSummaries(in: makeContainer(storeURL: directory.appendingPathComponent("export.store")))
+    }
+
+    private func checkPublicSummaries(in container: ModelContainer) async throws {
+        let context = container.mainContext
+        let instant = Date(timeIntervalSince1970: 1_700_000_000)
+
+        func insert(_ index: Int, source: SessionSource = .timer, id: UUID? = nil) -> UUID {
+            let end = instant.addingTimeInterval(Double(index))
+            let seconds = source == .screenTime ? 600 : 1500
+            let row = StudySession(
+                startAt: end.addingTimeInterval(-Double(seconds)), endAt: end, seconds: seconds, source: source,
+                deviceDayKey: "fixture", subjectNameSnapshot: source == .screenTime ? "PRIVATE_FIXTURE" : "Theme",
+                subjectColorHexSnapshot: "#224466"
+            )
+            if let id { row.id = id }
+            context.insert(row)
+            return row.id
+        }
+
+        let publicIDs = (0...PomoGemDataExportPolicy.batchSize).map { insert($0) }
+        let conflict = insert(401)
+        _ = insert(402, source: .screenTime, id: conflict)
+        // A stored row can be present but ineligible for canonical projection.
+        // Keep the valid neighboring groups, without exporting a partial one.
+        let unsupported = insert(403, source: .manual)
+        let shared = Array(publicIDs.prefix(9))
+        let last = Array(publicIDs.suffix(10))
+        // More physical rows than the shared lookup allows must trigger
+        // individual verification without dropping either adjacent summary.
+        let repeated = (0..<10).map { insert(500 + $0) }
+        for id in repeated {
+            for i in 0..<54 { _ = insert(600 + i, id: id) }
+        }
+        var expected: [String] = []
+        let groups: [(members: [UUID], allowed: Bool)] = [
+            (shared + [publicIDs[9]], true), (shared + [UUID()], false), (shared + [conflict], false),
+            (last, true), (shared + [publicIDs[10]], true), (publicIDs, true),
+            (last, true), (last + [unsupported], false), (repeated, true)
+        ]
+        for (index, group) in groups.enumerated() {
+            let members = group.members
+            let date = instant.addingTimeInterval(Double(index))
+            let summary = AggregatePebble(
+                createdAt: date, level: 2, pebbleCount: members.count,
+                childAggregateCount: 0, grams: 999_999, measuredPebbleCount: members.count,
+                colorMixJSON: "[]", subjectMixJSON: "[]", periodStart: instant, periodEnd: date,
+                sessionIDs: members
+            )
+            context.insert(summary)
+            if group.allowed { expected.append(summary.id.uuidString) }
+        }
+        try context.save()
+        let result = try await PomoGemDataExportWorker(modelContainer: container).export(
+            appInfo: .init(version: "test", build: "test")
+        )
+        defer { try? PomoGemDataExporter.removeExport(at: result.fileURL) }
+        let data = try Data(contentsOf: result.fileURL)
+        XCTAssertNil(data.range(of: Data("PRIVATE_FIXTURE".utf8)))
+        XCTAssertNil(data.range(of: Data(conflict.uuidString.utf8)))
+        let json = try XCTUnwrap(try JSONSerialization.jsonObject(with: data) as? [String: Any])
+        let records = try XCTUnwrap(json["records"] as? [String: Any])
+        let summaries = try XCTUnwrap(records["aggregatePebbles"] as? [[String: Any]])
+        XCTAssertEqual(summaries.compactMap { $0["id"] as? String }, expected)
+        XCTAssertEqual(summaries.compactMap { $0["pebbleCount"] as? Int }, [10, 10, 10, publicIDs.count, 10, 10])
+        XCTAssertEqual(result.recordCounts.studySessions, publicIDs.count + 1 + repeated.count * 55)
+        XCTAssertEqual(result.recordCounts.aggregatePebbles, expected.count)
+        XCTAssertEqual(try context.fetchCount(FetchDescriptor<AggregatePebble>()), groups.count)
+    }
+
+    func testExportRetainsOwnerOnlyAccessAfterPublication() async throws {
+        let container = try makeContainer()
+        let result = try await PomoGemDataExportWorker(modelContainer: container).export(
+            appInfo: .init(version: "test", build: "test")
+        )
+        defer { try? PomoGemDataExporter.removeExport(at: result.fileURL) }
+        let directory = result.fileURL.deletingLastPathComponent()
+        let manager = FileManager.default
+        let directoryAttributes = try manager.attributesOfItem(atPath: directory.path)
+        let fileAttributes = try manager.attributesOfItem(atPath: result.fileURL.path)
+        XCTAssertEqual(directoryAttributes[.posixPermissions] as? Int, 0o700)
+        XCTAssertEqual(fileAttributes[.posixPermissions] as? Int, 0o600)
+        XCTAssertEqual(try manager.contentsOfDirectory(atPath: directory.path), [result.fileURL.lastPathComponent])
+    }
+
+    func testCancellationDuringWritingOrBeforePublicationRemovesThePartialExport() async throws {
+        let container = try makeContainer()
+        let manager = FileManager.default
+        let root = manager.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try manager.createDirectory(at: root, withIntermediateDirectories: true)
+        defer { try? manager.removeItem(at: root) }
+        let keep = root.appendingPathComponent("keep.txt")
+        try Data("keep".utf8).write(to: keep)
+        let now = Date(timeIntervalSince1970: 1_700_000_000)
+        for index in 0...PomoGemDataExportPolicy.batchSize {
+            let end = now.addingTimeInterval(Double(index))
+            container.mainContext.insert(StudySession(
+                startAt: end.addingTimeInterval(-1500), endAt: end, seconds: 1500,
+                source: .timer, deviceDayKey: "fixture", subjectNameSnapshot: "Theme \(index)",
+                subjectColorHexSnapshot: "#223344"
+            ))
+        }
+        try container.mainContext.save()
+        for lastStep in [false, true] {
+            let worker = PomoGemDataExportWorker(modelContainer: container)
+            let task = Task {
+                try await worker.export(appInfo: .init(version: "test", build: "test"), destinationRoot: root) { state in
+                    if lastStep ? state.phase == .finishing : state.completedRecords == PomoGemDataExportPolicy.batchSize {
+                        withUnsafeCurrentTask { $0?.cancel() }
+                    }
+                }
+            }
+            do {
+                _ = try await task.value
+                XCTFail("Cancelled export was published")
+            } catch is CancellationError {}
+            XCTAssertEqual(try manager.contentsOfDirectory(atPath: root.path), ["keep.txt"])
+        }
     }
 
     func testCleanupOnlyRemovesOwnedExportDirectory() async throws {

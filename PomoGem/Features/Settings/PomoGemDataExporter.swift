@@ -3,9 +3,9 @@ import SwiftData
 
 /// Versioned external export. Screen Time records stay in personal storage.
 ///
-/// The file is intentionally written one record at a time. A long-lived account
-/// can contain hundreds of thousands of sessions, so constructing a Codable
-/// object graph in memory would make the user-facing export action unreliable.
+/// Encode one record at a time and coalesce short writes in a bounded buffer.
+/// A long-lived account can contain hundreds of thousands of sessions, so the
+/// export never constructs the entire Codable object graph in memory.
 enum PomoGemDataExportPolicy {
     static let format = "jp.hinoshiba.pomogem.user-data"
     static let schemaVersion = 4
@@ -183,7 +183,7 @@ actor PomoGemDataExportWorker {
         exportedAt: Date = .now,
         destinationRoot: URL? = nil,
         includesRetainedRareRewardModels: Bool = RareRewardReleasePolicy.isEnabled,
-        progress: ProgressHandler = { _ in }
+        progress: @escaping ProgressHandler = { _ in }
     ) throws -> PomoGemDataExportResult {
         try Task.checkCancellation()
         let shouldIncludeRetainedRareRewardModels = RareRewardReleasePolicy
@@ -207,13 +207,10 @@ actor PomoGemDataExportWorker {
             PomoGemDataExportPolicy.directoryPrefix + UUID().uuidString.lowercased(),
             isDirectory: true
         )
-        let protectedAttributes: [FileAttributeKey: Any] = [
-            .protectionKey: FileProtectionType.complete
-        ]
         try manager.createDirectory(
             at: exportDirectory,
             withIntermediateDirectories: false,
-            attributes: protectedAttributes
+            attributes: [.protectionKey: FileProtectionType.complete, .posixPermissions: 0o700]
         )
         let partialURL = exportDirectory.appendingPathComponent(
             PomoGemDataExportPolicy.partialFilename,
@@ -224,15 +221,16 @@ actor PomoGemDataExportWorker {
             isDirectory: false
         )
 
-        guard manager.createFile(
-            atPath: partialURL.path,
-            contents: nil,
-            attributes: protectedAttributes
-        ) else {
-            throw CocoaError(.fileWriteUnknown)
-        }
         var handle: FileHandle?
         do {
+            try Task.checkCancellation()
+            guard manager.createFile(
+                atPath: partialURL.path,
+                contents: nil,
+                attributes: [.protectionKey: FileProtectionType.complete, .posixPermissions: 0o600]
+            ) else {
+                throw CocoaError(.fileWriteUnknown)
+            }
             let openedHandle = try FileHandle(forWritingTo: partialURL)
             handle = openedHandle
             let encoder = Self.makeEncoder()
@@ -306,7 +304,7 @@ actor PomoGemDataExportWorker {
                 snapshot: AchievementStoneExportRecord.init
             )
             try Self.write(",", to: openedHandle)
-            let aggregateCount = try writeCollection(
+            let aggregateCount = try writeSummaryCollection(
                 key: "aggregatePebbles",
                 displayName: String(localized: "結晶", table: "Settings", comment: "Export progress: the collection being written (crystals)"),
                 descriptor: FetchDescriptor<AggregatePebble>(sortBy: [
@@ -318,20 +316,20 @@ actor PomoGemDataExportWorker {
                 completed: &completed,
                 estimatedTotal: estimatedTotal,
                 progress: progress,
-                snapshot: { value -> AggregatePebbleExportRecord? in
+                excludedIDs: privateSessionIDs,
+                membership: { value in
                     // A compact parent's totals do not retain record origins.
-                    // Export only complete leaf membership, never an estimate.
-                    guard value.childAggregateIDs.isEmpty, value.childAggregateCount == 0,
-                          let members = try publicSummaryMembers(
-                            value.sessionIDs, pebbleCount: value.pebbleCount
-                          ),
-                          let projection = ShareAggregateVisual(externallySharing: value.id, members: members)
+                    guard value.childAggregateIDs.isEmpty, value.childAggregateCount == 0 else { return nil }
+                    return (value.sessionIDs, value.pebbleCount)
+                },
+                snapshot: { value, members -> AggregatePebbleExportRecord? in
+                    guard let projection = ShareAggregateVisual(externallySharing: value.id, members: members)
                     else { return nil }
                     return AggregatePebbleExportRecord(value, publicProjection: projection, members: members)
                 }
             )
             try Self.write(",", to: openedHandle)
-            let stratumCount = try writeCollection(
+            let stratumCount = try writeSummaryCollection(
                 key: "legacyStrata",
                 displayName: String(localized: "旧形式の地層", table: "Settings", comment: "Export progress: the collection being written (strata from an older version)"),
                 descriptor: FetchDescriptor<Stratum>(sortBy: [
@@ -343,11 +341,10 @@ actor PomoGemDataExportWorker {
                 completed: &completed,
                 estimatedTotal: estimatedTotal,
                 progress: progress,
-                snapshot: { value -> StratumExportRecord? in
-                    guard let members = try publicSummaryMembers(
-                        value.sessionIDs, pebbleCount: value.pebbleCount
-                    ),
-                          let projection = ShareAggregateVisual(externallySharing: value.id, members: members)
+                excludedIDs: privateSessionIDs,
+                membership: { ($0.sessionIDs, $0.pebbleCount) },
+                snapshot: { value, members -> StratumExportRecord? in
+                    guard let projection = ShareAggregateVisual(externallySharing: value.id, members: members)
                     else { return nil }
                     return StratumExportRecord(value, publicProjection: projection)
                 }
@@ -513,6 +510,7 @@ actor PomoGemDataExportWorker {
             try Self.write("},\"recordCounts\":", to: openedHandle)
             try Self.writeEncoded(actualCounts, encoder: encoder, to: openedHandle)
             try Self.write("}", to: openedHandle)
+            try Task.checkCancellation()
             try openedHandle.synchronize()
             try openedHandle.close()
             handle = nil
@@ -572,24 +570,118 @@ actor PomoGemDataExportWorker {
         handle: FileHandle,
         completed: inout Int,
         estimatedTotal: Int,
-        progress: ProgressHandler,
+        progress: @escaping ProgressHandler,
         snapshot: (Model) throws -> Record?
     ) throws -> Int where Model: PersistentModel, Record: Encodable {
+        try writeRecords(
+            key: key, displayName: displayName, encoder: encoder, handle: handle,
+            completed: &completed, estimatedTotal: estimatedTotal, progress: progress
+        ) { (emit: (Record) throws -> Void) in
+            try modelContext.enumerate(descriptor, batchSize: PomoGemDataExportPolicy.batchSize) { model in
+                try Task.checkCancellation()
+                if let record = try snapshot(model) { try emit(record) }
+            }
+        }
+    }
+
+    /// Preserve the model order. Adjacent summaries can share one bounded
+    /// membership fetch. A larger individual summary is checked in slices.
+    private func writeSummaryCollection<Model, Record>(
+        key: String,
+        displayName: String,
+        descriptor: FetchDescriptor<Model>,
+        encoder: JSONEncoder,
+        handle: FileHandle,
+        completed: inout Int,
+        estimatedTotal: Int,
+        progress: @escaping ProgressHandler,
+        excludedIDs: Set<UUID>,
+        membership: (Model) -> (ids: [UUID], count: Int)?,
+        snapshot: (Model, [StudySession]) -> Record?
+    ) throws -> Int where Model: PersistentModel, Record: Encodable {
+        let batchSize = PomoGemDataExportPolicy.batchSize
+        return try writeRecords(
+            key: key, displayName: displayName, encoder: encoder, handle: handle,
+            completed: &completed, estimatedTotal: estimatedTotal, progress: progress
+        ) { (emit: (Record) throws -> Void) in
+            var pending: [(model: Model, ids: Set<UUID>)] = []
+            var idCount = 0
+
+            func flush() throws {
+                guard !pending.isEmpty else { return }
+                try Task.checkCancellation()
+                // Never treat a truncated shared query as proof of membership.
+                // Fall back to the individual bounded checks for dense duplicates
+                // and for a single large summary spanning multiple batches.
+                var shared: [(UUID, StudySession)]?
+                if pending.count > 1 {
+                    let ids = Array(Set(pending.flatMap(\.ids)))
+                    shared = try fetchSummaryRows(ids, maximum: batchSize * 2)?.map { ($0.id, $0) }
+                }
+                for entry in pending {
+                    guard let members = try publicSummaryMembers(entry.ids, shared: shared),
+                          let record = snapshot(entry.model, members) else { continue }
+                    try emit(record)
+                }
+                pending.removeAll(keepingCapacity: true)
+                idCount = 0
+            }
+
+            try modelContext.enumerate(descriptor, batchSize: batchSize) { model in
+                try Task.checkCancellation()
+                guard let candidate = membership(model),
+                      candidate.count >= Constants.Jar.minimumAggregateFanIn else { return }
+                let ids = Set(candidate.ids)
+                guard ids.count == candidate.count, ids.isDisjoint(with: excludedIDs) else { return }
+                if idCount + ids.count > batchSize { try flush() }
+                pending.append((model, ids))
+                idCount += ids.count
+                if idCount >= batchSize { try flush() }
+            }
+            try flush()
+        }
+    }
+
+    private func writeRecords<Record: Encodable>(
+        key: String,
+        displayName: String,
+        encoder: JSONEncoder,
+        handle: FileHandle,
+        completed: inout Int,
+        estimatedTotal: Int,
+        progress: @escaping ProgressHandler,
+        enumerate: (_ emit: (Record) throws -> Void) throws -> Void
+    ) throws -> Int {
+        try Task.checkCancellation()
         try Self.write("\"\(key)\":[", to: handle)
         var collectionCount = 0
-        try modelContext.enumerate(
-            descriptor,
-            batchSize: PomoGemDataExportPolicy.batchSize
-        ) { model in
+        var buffer = Data()
+        let capacity = 64 * 1024
+        func flush() throws {
+            guard !buffer.isEmpty else { return }
             try Task.checkCancellation()
-            guard let record = try snapshot(model) else { return }
+            try handle.write(contentsOf: buffer)
+            buffer.removeAll(keepingCapacity: true)
+        }
+
+        try enumerate { record in
+            try Task.checkCancellation()
+            let encoded = try encoder.encode(record)
             if collectionCount > 0 {
-                try Self.write(",", to: handle)
+                if buffer.count == capacity { try flush() }
+                buffer.append(0x2c) // comma
             }
-            try Self.writeEncoded(record, encoder: encoder, to: handle)
+            if encoded.count > capacity - buffer.count { try flush() }
+            if encoded.count >= capacity {
+                // A single large record already owns its encoded bytes.
+                try handle.write(contentsOf: encoded)
+            } else {
+                buffer.append(encoded)
+            }
             collectionCount += 1
             completed += 1
             if collectionCount.isMultiple(of: PomoGemDataExportPolicy.batchSize) {
+                try flush()
                 progress(PomoGemDataExportProgress(
                     phase: .writing(collectionName: displayName),
                     completedRecords: completed,
@@ -597,6 +689,7 @@ actor PomoGemDataExportWorker {
                 ))
             }
         }
+        try flush()
         try Self.write("]", to: handle)
         progress(PomoGemDataExportProgress(
             phase: .writing(collectionName: displayName),
@@ -606,25 +699,38 @@ actor PomoGemDataExportWorker {
         return collectionCount
     }
 
-    /// Bounded queries keep long exports streaming. Every physical copy must
-    /// be public; absent, conflicting private or truncated membership fails
-    /// closed. No row or personal aggregate is rewritten during this check.
+    private func fetchSummaryRows(_ ids: [UUID], maximum: Int) throws -> [StudySession]? {
+        var descriptor = FetchDescriptor<StudySession>(predicate: #Predicate { ids.contains($0.id) })
+        descriptor.fetchLimit = maximum + 1
+        let rows = try modelContext.fetch(descriptor)
+        return rows.count <= maximum ? rows : nil
+    }
+
+    /// Check every physical copy before choosing canonical records. A private,
+    /// missing or over-limit member disqualifies only its own summaries.
     private func publicSummaryMembers(
-        _ ids: [UUID], pebbleCount: Int
+        _ ids: Set<UUID>, shared: [(UUID, StudySession)]?
     ) throws -> [StudySession]? {
-        let membership = Array(Set(ids))
-        guard !membership.isEmpty, membership.count == pebbleCount else { return nil }
+        let membership = Array(ids)
         var members: [StudySession] = []
         for offset in stride(from: 0, to: membership.count, by: PomoGemDataExportPolicy.batchSize) {
             try Task.checkCancellation()
             let batch = Array(membership[offset..<min(offset + PomoGemDataExportPolicy.batchSize, membership.count)])
-            var descriptor = FetchDescriptor<StudySession>(predicate: #Predicate { batch.contains($0.id) })
-            let limit = batch.count * BoundedHistoryPolicy.maximumPhysicalRowsPerLogicalSession + 1
-            descriptor.fetchLimit = limit
-            let rows = try modelContext.fetch(descriptor)
-            guard rows.count < limit, Set(rows.map(\.id)) == Set(batch),
+            let maximum = batch.count * BoundedHistoryPolicy.maximumPhysicalRowsPerLogicalSession
+            let rows: [StudySession]
+            if let shared {
+                rows = shared.compactMap { ids.contains($0.0) ? $0.1 : nil }
+            } else {
+                guard let fetched = try fetchSummaryRows(batch, maximum: maximum) else { return nil }
+                rows = fetched
+            }
+            guard rows.count <= maximum,
                   rows.allSatisfy(ExternalStudyDataPolicy.allows) else { return nil }
-            members.append(contentsOf: StudySessionSyncPolicy.canonicalSessions(from: rows))
+            // Integrity filtering may drop the only copy of an ID. Recheck
+            // membership on the exact projection that will be exported.
+            let canonical = StudySessionSyncPolicy.canonicalSessions(from: rows)
+            guard canonical.count == batch.count, Set(canonical.map(\.id)) == Set(batch) else { return nil }
+            members.append(contentsOf: canonical)
         }
         return members
     }
