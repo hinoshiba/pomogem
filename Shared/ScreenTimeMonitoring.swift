@@ -88,7 +88,8 @@ final class ScreenTimeMonitoring {
     private let store: ScreenTimeStore
     private let center: ScreenTimeActivityCenterDriving
     private let authorizationStatus: () -> AuthorizationStatus
-    /// nil waits for the monitoring lock forever, which only the app may do.
+    /// Optional additional limit for registration. The extension's store
+    /// already bounds both registration and receipt locks per callback.
     private let lockTimeout: TimeInterval?
     /// Readable so a test can pin it. `synchronizeLocked` is the only reader,
     /// and the value it reads decides whether a whole day gets registered, so
@@ -122,7 +123,9 @@ final class ScreenTimeMonitoring {
                   authorizationStatus: { authorization() ? .approved : .denied })
     }
 
-    /// The monitor extension's one construction, written HERE rather than at
+    /// Construct one monitor for each delivered callback. Its registration
+    /// and ledger locks share a continuous deadline, even on the repair path.
+    /// The monitor extension's construction is written HERE rather than at
     /// its call site in `PomoGemScreenTimeMonitor` so that it can be tested.
     /// That target is not linked into `PomoGemTests` — `project.yml` gives the
     /// unit tests only their own sources and the app host — so a `host:`
@@ -137,7 +140,7 @@ final class ScreenTimeMonitoring {
         lockTimeout: TimeInterval,
         authorizationStatus: @escaping () -> AuthorizationStatus = { AuthorizationCenter.shared.authorizationStatus }
     ) -> ScreenTimeMonitoring {
-        ScreenTimeMonitoring(store: store, center: center, lockTimeout: lockTimeout,
+        ScreenTimeMonitoring(store: store.forCallback(lockTimeout: lockTimeout), center: center,
                              host: .monitorExtension, authorizationStatus: authorizationStatus)
     }
 

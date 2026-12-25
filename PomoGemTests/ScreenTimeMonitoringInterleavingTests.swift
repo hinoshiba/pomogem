@@ -162,6 +162,50 @@ final class ScreenTimeMonitoringInterleavingTests: XCTestCase {
         }
     }
 
+    /// Suspension while writing a receipt must not hold the extension in
+    /// flock. A later cumulative threshold still catches up exactly once.
+    func testExtensionBoundsReceiptWaitAndRecoversOnTheNextCallback() throws {
+        try withFixture(installed: .complete) { store, center, original, ledgerURL in
+            let root = ledgerURL.deletingLastPathComponent().deletingLastPathComponent()
+            let held = expectation(description: "The app holds the ledger lock")
+            let release = DispatchSemaphore(value: 0)
+            let finished = expectation(description: "The app released the ledger lock")
+            DispatchQueue.global().async {
+                defer { finished.fulfill() }
+                try? ScreenTimeStore(directory: root).update { _ in
+                    held.fulfill()
+                    _ = release.wait(timeout: .now() + 4)
+                }
+            }
+            wait(for: [held], timeout: 5)
+
+            func monitor() -> ScreenTimeMonitoring {
+                ScreenTimeMonitoring.forMonitorExtension(
+                    store: store, center: center, lockTimeout: 0.15, authorizationStatus: { .approved })
+            }
+            let activity = original.runs[0].activityPrefix + "0"
+            let began = ContinuousClock.now
+            XCTAssertThrowsError(try monitor().handleThreshold(eventName: "1", activityName: activity, now: now)) {
+                guard case ScreenTimeError.unavailable = $0 else { return XCTFail("Unexpected error: \($0)") }
+            }
+            let elapsed = began.duration(to: .now)
+            release.signal()
+            wait(for: [finished], timeout: 5)
+            XCTAssertGreaterThanOrEqual(elapsed, .milliseconds(145))
+            XCTAssertLessThan(elapsed, .seconds(2))
+            XCTAssertEqual(try store.snapshot().runs[0].highestThreshold, 0)
+            XCTAssertEqual(center.stopCalls, [])
+            XCTAssertEqual(center.startedNames, [])
+
+            try monitor().handleThreshold(eventName: "2", activityName: activity, now: now)
+            try monitor().handleThreshold(eventName: "1", activityName: activity, now: now)
+            let recovered = try store.snapshot()
+            XCTAssertEqual(recovered.runs[0].highestThreshold, 2)
+            XCTAssertEqual(recovered.callbackCounters?.thresholdsRecorded, 1)
+            XCTAssertEqual(recovered.callbackCounters?.thresholdsIgnoredByLedger, 1)
+        }
+    }
+
     /// With a bound, a blocked registration pass is skipped instead of holding
     /// the extension in flock until the OS kills it.
     func testBoundedLockWaitSkipsTheRegistrationPassInsteadOfBlocking() throws {
