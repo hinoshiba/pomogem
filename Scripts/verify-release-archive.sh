@@ -1066,6 +1066,9 @@ scan_release_binary() {
     'POMOGEM_REAL_' \
     'POMOGEM_RUN_40_YEAR_PERSISTENCE' \
     'liveForIsolatedTesting' \
+    'UnitTestHost' \
+    'SimulatorEntry' \
+    'XCTestConfigurationFilePath' \
     'FortyYearPersistentUITestFixture' \
     'FortyYearDebugScenario' \
     'FortyYearPersistenceHarness' \

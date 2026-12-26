@@ -328,7 +328,40 @@ enum LocalPreviewLaunchPolicy {
     }
 }
 
+#if DEBUG && targetEnvironment(simulator)
+/// Hosted unit tests need a connected scene, but starting the regular app
+/// would also open the model store, transactions and notification services.
+/// UI tests launch the regular app in a separate process.
 @main
+@MainActor
+enum SimulatorEntry {
+    static func main() {
+        if ProcessInfo.processInfo.environment["XCTestConfigurationFilePath"] != nil
+            || NSClassFromString("XCTestCase") != nil {
+            UnitTestHost.main()
+        } else {
+            PomoGemApp.main()
+        }
+    }
+}
+
+@MainActor
+struct UnitTestHost: App {
+    private(set) static var started = false
+
+    init() {
+        Self.started = true
+    }
+
+    var body: some Scene {
+        WindowGroup { Color.clear }
+    }
+}
+#endif
+
+#if !DEBUG || !targetEnvironment(simulator)
+@main
+#endif
 @MainActor
 struct PomoGemApp: App {
     @UIApplicationDelegateAdaptor(PomoGemAppDelegate.self) private var appDelegate

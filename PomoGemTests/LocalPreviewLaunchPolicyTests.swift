@@ -5,6 +5,13 @@ import XCTest
 @testable import PomoGem
 
 final class LocalPreviewLaunchPolicyTests: XCTestCase {
+#if DEBUG && targetEnvironment(simulator)
+    @MainActor
+    func testHostedUnitTestsStartWithoutTheRegularApp() {
+        XCTAssertTrue(UnitTestHost.started)
+    }
+#endif
+
     func testLaunchWaitsForBothLifecycleSignalsWithoutReportingAnAccountError() {
         for phase in [ScenePhase.inactive, .background, .active] {
             for applicationState in [UIApplication.State.inactive, .background, .active] {

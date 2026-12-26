@@ -20,6 +20,6 @@ case "${CI_BRANCH:-}/${CI_GIT_REF:-}" in
 esac
 case "${CI_PRODUCT_PLATFORM:-}/${CI_XCODE_SCHEME:-}/${CI_XCODEBUILD_ACTION:-}" in
     iOS/PomoGem/build) ;;
-    iOS/PomoGem/build-for-testing|iOS/PomoGem/test-without-building) ;;
+    iOS/PomoGem-CloudTests/build-for-testing|iOS/PomoGem-CloudTests/test-without-building) ;;
     *) deny ;;
 esac
