@@ -6550,7 +6550,7 @@ final class JarScene: SKScene, SKPhysicsContactDelegate, ObservableObject {
         }
         isGemBedBaking = true
         let generation = gemBedBakeGeneration
-        DispatchQueue.global(qos: .userInitiated).async {
+        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
             let texture = GemArtwork.bedTexture(width: width, height: height, slotHexes: hexes, scale: scale)
             DispatchQueue.main.async { [weak self] in
                 MainActor.assumeIsolated {
