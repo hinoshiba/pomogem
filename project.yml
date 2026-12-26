@@ -252,3 +252,40 @@ schemes:
         - PomoGemUITests
     archive:
       config: Release
+  # Xcode Cloud runs tests away from the source checkout. Select portable
+  # unit tests here and retain the complete suite in the PomoGem scheme.
+  PomoGem-CloudTests:
+    build:
+      targets:
+        PomoGem: [test]
+        PomoGemTests: [test]
+    test:
+      config: Debug
+      language: ja
+      region: JP
+      targets:
+        - name: PomoGemTests
+          selectedTests:
+            - LocalPreviewLaunchPolicyTests/testHostedUnitTestsStartWithoutTheRegularApp()
+            - LocalizationEnvironmentTests/testHostRunsInJapanese()
+            - AppEntryLinkTests
+            - BoundedLaunchPreparationTests
+            - FocusLeavePolicyTests
+            - FocusPersistenceTests
+            - FocusShieldControllerTests
+            - FocusShieldEngineTests
+            - HomeProjectionTests
+            - JarGravityMappingTests
+            - JarIdleEnergyTests
+            - JarRenderingPerformanceTests
+            - LogHistoryReadsTests/testAchievementRevisionsRequireTheCurrentStoredEpochEvenBeforeTheViewRefreshes()
+            - LogHistoryReadsTests/testArchiveReadBeforeAVerificationIsInvalidatedIsNeverShownAgain()
+            - LogHistoryReadsTests/testArchiveResolvesTheVisibleRecordOnceAndKeepsEachLayerIndependent()
+            - NotificationManagerRaceTests
+            - PersistenceSessionLifetimeTests
+            - PomoGemStorageSnapshotTests
+            - ScreenTimeCallbackDiagnosticsTests
+            - ScreenTimeControllerConcurrencyTests
+            - StorageTransferReleasePolicyTests
+            - StorageTransferStoreFilesTests
+            - TimerForegroundResolutionTests

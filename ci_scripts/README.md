@@ -5,7 +5,8 @@ The hooks run automatically in Xcode Cloud. They do not create a workflow.
 
 | Platform | Scheme | Supported actions |
 | --- | --- | --- |
-| iOS | `PomoGem` | Build and Test |
+| iOS | `PomoGem` | Build |
+| iOS | `PomoGem-CloudTests` | Test |
 
 1. Retire any old release workflow first. In Xcode, select the existing app
    record and authorized team. Grant Xcode Cloud access only to this repository.
@@ -19,9 +20,16 @@ The hooks run automatically in Xcode Cloud. They do not create a workflow.
    reference stops the hook. Use a branch change on `main` if neither is available.
    Only enable the actions listed above.
 
-For Test, select an iPhone simulator and start with the PomoGemTests unit
-target. Keep long-running and permission-dependent UI cases in dedicated
-test runs. A cloud build does not validate CloudKit or Screen Time on devices.
+For the optional Test action, select `PomoGem-CloudTests`, **Use Scheme
+Settings**, and an iPhone simulator. Xcode Cloud [runs tests without the
+checkout](https://developer.apple.com/documentation/xcode/configuring-your-xcode-cloud-workflow-s-actions).
+The test scheme selects unit tests that run from the built products alone.
+It has no UI target or archive build entries.
+
+Keep the full `PomoGem` scheme for local and GitHub Actions checks, including
+tests that inspect source files, catalogs and the project. Keep permission-
+dependent UI cases in dedicated runs. Cloud verification does not validate
+CloudKit or Screen Time on devices.
 
 Enforce these restrictions in the service. A checkout can change its own
 hooks. Keep fork and pull request builds in GitHub Actions without Apple

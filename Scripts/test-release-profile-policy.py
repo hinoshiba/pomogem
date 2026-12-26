@@ -200,6 +200,7 @@ class ReleaseTestExclusionTests(unittest.TestCase):
             for marker in ("POMOGEM_REAL_STORAGE_TRANSFER", "POMOGEM_REAL_TRANSFER_LIFECYCLE",
                            "POMOGEM_REAL_CLOUD_AUDIT", "POMOGEM_UI_TEST_STORAGE_TRANSFER",
                            "liveForIsolatedTesting", "POMOGEM_REAL_SCREENTIME",
+                           "UnitTestHost", "SimulatorEntry", "XCTestConfigurationFilePath",
                            "ScreenTimeSettingsUITestFixture", "StorageTransferSettingsUITestFixture",
                            "RealDeviceScreenTimeUITests",
                            "$s7PomoGem22StorageTransferRuntimeC22liveForIsolatedTestingACyKFZ"):
@@ -214,7 +215,7 @@ class ReleaseTestExclusionTests(unittest.TestCase):
                                     capture_output=True, check=False)
             self.assertEqual(result.returncode, 0)
 
-    def test_ci_scan_rejects_dedicated_factory_in_host_and_nested_widget(self) -> None:
+    def test_ci_scan_rejects_debug_hooks_in_host_and_extensions(self) -> None:
         # Execute the checked-in CI step against inert files. This also catches
         # regressions where the archive scanner is updated but CI is not.
         workflow = Path(__file__).resolve().parents[1] / ".github/workflows/ci.yml"
@@ -235,7 +236,8 @@ class ReleaseTestExclusionTests(unittest.TestCase):
             ordinary = b"StorageTransferRuntime\nStorageTransferReleasePolicy\nallowsCloudReplacement\nisolatedTesting\n"
             environment = dict(os.environ, RUNNER_TEMP=directory)
             for binary in (host, widget, monitor):
-                for marker in ("liveForIsolatedTesting",
+                for marker in ("liveForIsolatedTesting", "POMOGEM_REAL_STORAGE_TRANSFER",
+                               "UnitTestHost", "SimulatorEntry", "XCTestConfigurationFilePath",
                                "$s7PomoGem22StorageTransferRuntimeC22liveForIsolatedTestingACyKFZ"):
                     with self.subTest(binary=binary.name, marker=marker):
                         host.write_bytes(ordinary)
