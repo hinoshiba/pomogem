@@ -526,11 +526,14 @@ final class HomeMenuAndManualEntryUITests: XCTestCase {
     private func checkJourneyCardIsReadable(_ card: XCUIElement) {
         let window = app.windows.firstMatch.frame
         let navigation = app.navigationBars["メニュー"]
+        let scroll = app.scrollViews.containing(.any, identifier: "home.fusion-progress.large-text").firstMatch
+        XCTAssertTrue(scroll.waitForExistence(timeout: 5))
         let origin = app.coordinate(withNormalizedOffset: .zero)
         var sawTitle = false
         for _ in 0..<14 {
-            let top = navigation.frame.maxY + 8
-            let bottom = window.maxY - 32
+            let viewport = scroll.frame.intersection(window)
+            let top = max(viewport.minY, navigation.frame.maxY) + 8
+            let bottom = min(viewport.maxY, window.maxY - 32)
             let room = bottom - top
             let frame = card.frame
             guard room > 80, frame.height > 0 else { break }
@@ -549,9 +552,11 @@ final class HomeMenuAndManualEntryUITests: XCTestCase {
                 : (sawTitle ? frame.maxY - bottom + 12 : frame.minY - top - 12)
             let distance = min(room * 0.6, max(28, abs(offset)))
             let y = offset > 0 ? bottom - 16 : top + 16
-            let start = origin.withOffset(CGVector(dx: window.midX, dy: y))
+            // Stay inside the menu's 16-point gutter. Starting a slow press
+            // on the planning button can activate it before the scroll begins.
+            let start = origin.withOffset(CGVector(dx: viewport.minX + 6, dy: y))
             let end = start.withOffset(CGVector(dx: 0, dy: offset > 0 ? -distance : distance))
-            start.press(forDuration: 0.05, thenDragTo: end, withVelocity: .slow, thenHoldForDuration: 0.2)
+            start.press(forDuration: 0.05, thenDragTo: end, withVelocity: .default, thenHoldForDuration: 0.2)
         }
         XCTFail("Could not read the full Weight Journey at AX5")
     }
