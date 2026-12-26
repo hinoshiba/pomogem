@@ -470,8 +470,8 @@ final class HomeMenuAndManualEntryUITests: XCTestCase {
     // MARK: - Large text (home-03, home-04)
 
     /// At AX5 the start button is on screen without scrolling, on the
-    /// smallest phone too, and the jar's progress has a readable card from
-    /// the first gem.
+    /// smallest phone too. The first gem adds a progress action on Home
+    /// and a readable Weight Journey card in the menu.
     func testStartButtonAndProgressAreReadableAtAccessibilitySize() {
         launch(accessibility5: true)
         let launcher = app.buttons["home.focus-launcher"]
@@ -479,8 +479,10 @@ final class HomeMenuAndManualEntryUITests: XCTestCase {
         let window = app.windows.firstMatch.frame
         XCTAssertTrue(launcher.isHittable, "The start button must be in the first viewport at AX5")
         XCTAssertLessThanOrEqual(launcher.frame.maxY, window.maxY)
-        XCTAssertFalse(app.descendants(matching: .any)["home.fusion-progress.large-text"].exists,
-                       "An empty jar has no progress card")
+        let progress = app.buttons["jar.time-fusion.progress"]
+        let card = app.descendants(matching: .any)["home.fusion-progress.large-text"]
+        XCTAssertFalse(progress.exists, "An empty jar has no time-progress action")
+        XCTAssertFalse(card.exists, "An empty jar has no progress card")
         saveScreenshot("home-ax5-empty")
 
         addThirtyMinutesManually()
@@ -503,17 +505,55 @@ final class HomeMenuAndManualEntryUITests: XCTestCase {
         )
         saveScreenshot("manual-undo-banner-ax5")
         waitForPendingManualEntryToSave()
-        let card = app.descendants(matching: .any)["home.fusion-progress.large-text"]
-        XCTAssertTrue(card.waitForExistence(timeout: 8), "The first gem gets the large-text progress card")
-        // D6 (v1.3): the card says the jar's one next-target line (重さの旅)
-        // in full-size text: 30 minutes are past 最初の一粒, on the way to
-        // はじめての1時間.
-        XCTAssertTrue(card.label.contains("重さの旅"), card.label)
-        XCTAssertTrue(card.label.contains("つぎの名所　卵10個ほど・1時間"), card.label)
+        XCTAssertTrue(waitForLabel(progress, containing: "次の結晶まで あと3時間40分", timeout: 8))
+        XCTAssertFalse(card.exists, "Home keeps the next-crystal action and the menu holds the detail")
         XCTAssertTrue(launcher.isHittable, "The start button stays in view with a gem in the jar")
         XCTAssertLessThanOrEqual(launcher.frame.maxY, window.maxY)
         pause(3.5)
         saveScreenshot("home-ax5-first-gem")
+
+        revealHomeMenuButton()
+        app.buttons["メニュー"].tap()
+        XCTAssertTrue(app.buttons["home.menu.close"].waitForExistence(timeout: 5))
+        XCTAssertTrue(card.waitForExistence(timeout: 8), "The first gem gets the menu's progress card")
+        XCTAssertTrue(card.label.contains("重さの旅"), card.label)
+        XCTAssertTrue(card.label.contains("つぎの名所　卵10個ほど・1時間"), card.label)
+        checkJourneyCardIsReadable(card)
+    }
+
+    /// At AX5 the detail can span more than one viewport. Check both ends
+    /// without relying on a partially visible card being hittable.
+    private func checkJourneyCardIsReadable(_ card: XCUIElement) {
+        let window = app.windows.firstMatch.frame
+        let navigation = app.navigationBars["メニュー"]
+        let origin = app.coordinate(withNormalizedOffset: .zero)
+        var sawTitle = false
+        for _ in 0..<14 {
+            let top = navigation.frame.maxY + 8
+            let bottom = window.maxY - 32
+            let room = bottom - top
+            let frame = card.frame
+            guard room > 80, frame.height > 0 else { break }
+            if !sawTitle, frame.minY >= top, frame.minY < bottom - 60, card.isHittable {
+                sawTitle = true
+                saveScreenshot("menu-ax5-first-gem-title")
+            }
+            if sawTitle, frame.maxY <= bottom, frame.maxY > top + 60, card.isHittable {
+                saveScreenshot("menu-ax5-first-gem-detail")
+                return
+            }
+
+            // Center short cards. For taller cards, read from the title down.
+            let offset = frame.height <= room
+                ? frame.midY - (top + bottom) / 2
+                : (sawTitle ? frame.maxY - bottom + 12 : frame.minY - top - 12)
+            let distance = min(room * 0.6, max(28, abs(offset)))
+            let y = offset > 0 ? bottom - 16 : top + 16
+            let start = origin.withOffset(CGVector(dx: window.midX, dy: y))
+            let end = start.withOffset(CGVector(dx: 0, dy: offset > 0 ? -distance : distance))
+            start.press(forDuration: 0.05, thenDragTo: end, withVelocity: .slow, thenHoldForDuration: 0.2)
+        }
+        XCTFail("Could not read the full Weight Journey at AX5")
     }
 
     func testPickingABackgroundLowersTheMenuSoTheBackgroundShows() {

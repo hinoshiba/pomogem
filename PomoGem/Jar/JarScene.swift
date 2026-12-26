@@ -3399,9 +3399,8 @@ final class JarScene: SKScene, SKPhysicsContactDelegate, ObservableObject {
         updateTapPresentationTrackingIfNeeded()
         advanceEntryRituals()
         var bodies = livePebbles
-        if bodies.contains(where: { !$0.hasLanded }) {
-            landRestingNewGemsIfNeeded(in: bodies)
-            // A landing callback may restore or replace the visible pile.
+        if bodies.contains(where: { !$0.hasLanded }), landRestingNewGemsIfNeeded(in: bodies) {
+            // Only a landing can call back and replace the visible pile.
             bodies = livePebbles
         }
         updateCompletionDropTrackingIfNeeded()
@@ -5518,7 +5517,9 @@ final class JarScene: SKScene, SKPhysicsContactDelegate, ObservableObject {
     /// receipts, the onboarding trial and the completion-drop guard all
     /// wait for this landing, so it must never starve. Under the default
     /// gravity a new gem is slow only once a landing contact has landed it.
-    private func landRestingNewGemsIfNeeded(in pebbles: [PebbleNode]) {
+    /// Returns true when a landing may have changed the live bodies.
+    private func landRestingNewGemsIfNeeded(in pebbles: [PebbleNode]) -> Bool {
+        var landed = false
         let now = lastSceneUpdateTime
         for pebble in pebbles where !pebble.hasLanded {
             let id = pebble.descriptor.id
@@ -5536,6 +5537,7 @@ final class JarScene: SKScene, SKPhysicsContactDelegate, ObservableObject {
                 continue
             }
             guard now - since >= Self.restingLandingDelay else { continue }
+            landed = true
             let down = gravityDirection
             land(
                 pebble,
@@ -5546,6 +5548,7 @@ final class JarScene: SKScene, SKPhysicsContactDelegate, ObservableObject {
                 )
             )
         }
+        return landed
     }
 
     // MARK: Gestures in the gravity frame (F3)
