@@ -19,7 +19,7 @@ final class CloudVerificationPresentationUITests: XCTestCase {
     }
 
     private func launch(verification: String, accessibility5: Bool = false, history: Int? = nil,
-                        rereadDelay: Int? = nil) {
+                        rereadDelay: Int? = nil, summaries: Bool = false) {
         app = XCUIApplication()
         app.launchEnvironment["POMOGEM_LOCAL_PREVIEW"] = "1"
         app.launchEnvironment["POMOGEM_UI_TEST_MODE"] = "1"
@@ -28,6 +28,7 @@ final class CloudVerificationPresentationUITests: XCTestCase {
         if let history {
             app.launchEnvironment["POMOGEM_UI_TEST_CLOUD_VERIFICATION_HISTORY"] = String(history)
         }
+        app.launchEnvironment["POMOGEM_UI_TEST_CLOUD_VERIFICATION_SUMMARIES"] = summaries ? "1" : "0"
         if let rereadDelay {
             app.launchEnvironment["POMOGEM_UI_TEST_CLOUD_VERIFICATION_REREAD_DELAY"] = String(rereadDelay)
         }
@@ -81,8 +82,8 @@ final class CloudVerificationPresentationUITests: XCTestCase {
     /// Review of PR #40. More history than pending Home holds (it keeps the
     /// newest 128 sessions and no aggregate): without a verified total the
     /// jar says 「再集計中」 instead of presenting its newest sessions as the
-    /// lifetime total, and once a verified total exists, the next pending
-    /// phase keeps showing it.
+    /// lifetime total. With no summaries even the verified page is a
+    /// lower bound, which the next pending phase must keep qualifying.
     func testAPendingJarWithMoreHistoryThanHomeHoldsNeverShrinksItsTotal() {
         launch(verification: "cycle-25", history: 200)
         let jar = app.descendants(matching: .any)["瓶"]
@@ -101,15 +102,13 @@ final class CloudVerificationPresentationUITests: XCTestCase {
         XCTAssertEqual(XCTWaiter.wait(for: [verified, verifiedValue], timeout: 40), .completed,
                        String(describing: jar.value))
         let verifiedText = (jar.value as? String) ?? ""
-        guard let massRange = verifiedText.range(of: "質量："),
-              let end = verifiedText[massRange.upperBound...].range(of: "グラム") else {
-            return XCTFail("No verified mass in \(verifiedText)")
-        }
-        let mass = String(verifiedText[massRange.upperBound..<end.upperBound])
+        // 128 visible sessions × 250 g. The other 72 have no summaries.
+        let mass = "32.00キログラム以上"
+        XCTAssertTrue(verifiedText.hasPrefix("現在確認できた集中時間の質量：\(mass)、集計整理中。"), verifiedText)
         saveScreenshot("pending-history-verified")
 
         let lastVerified = XCTNSPredicateExpectation(
-            predicate: NSPredicate(format: "value CONTAINS %@", "iCloudを確認中。この端末で確認済みの集中時間の質量：\(mass)"),
+            predicate: NSPredicate(format: "value CONTAINS %@", "iCloudを確認中。この端末で確認済みの集中時間の質量：\(mass)。"),
             object: jar)
         XCTAssertEqual(XCTWaiter.wait(for: [lastVerified], timeout: 40), .completed,
                        "Pending again, the jar keeps the verified \(mass): \(String(describing: jar.value))")
@@ -153,10 +152,7 @@ final class CloudVerificationPresentationUITests: XCTestCase {
         XCTAssertEqual(XCTWaiter.wait(for: [verified], timeout: 15), .completed, String(describing: jar.value))
         let verifiedValue = (jar.value as? String) ?? ""
         for seconds in [5.0, 10.0] {
-            XCUIDevice.shared.press(.home)
-            Thread.sleep(forTimeInterval: seconds)
-            app.activate()
-            XCTAssertTrue(app.wait(for: .runningForeground, timeout: 10))
+            moveAway(for: seconds)
             XCTAssertTrue(jar.waitForExistence(timeout: 5))
             let seen = sampledValues(of: jar, for: 4)
             XCTAssertFalse(seen.contains { $0.contains("iCloudを確認中") },
@@ -175,10 +171,7 @@ final class CloudVerificationPresentationUITests: XCTestCase {
         let verified = XCTNSPredicateExpectation(
             predicate: NSPredicate(format: "value CONTAINS %@", "記録した集中時間の質量："), object: jar)
         XCTAssertEqual(XCTWaiter.wait(for: [verified], timeout: 15), .completed, String(describing: jar.value))
-        XCUIDevice.shared.press(.home)
-        Thread.sleep(forTimeInterval: 20)
-        app.activate()
-        XCTAssertTrue(app.wait(for: .runningForeground, timeout: 10))
+        moveAway(for: 20)
         let pending = XCTNSPredicateExpectation(
             predicate: NSPredicate(format: "value CONTAINS %@", "iCloudを確認中。この端末で確認済みの集中時間の質量："),
             object: jar)
@@ -193,7 +186,9 @@ final class CloudVerificationPresentationUITests: XCTestCase {
     /// 「再集計中」 over 「この端末で確認済み 0粒」 with no time core. The fixture
     /// slows each read to two seconds: the jar keeps what it showed.
     func testTheJarKeepsItsTotalWhileHomeReReadsItsPage() {
-        launch(verification: "cycle-12", history: 200, rereadDelay: 2)
+        // 120 loose sessions and eight groups of ten count once verified.
+        // While pending, Home ignores the summaries and sees only 128.
+        launch(verification: "cycle-12", history: 200, rereadDelay: 2, summaries: true)
         let jar = app.descendants(matching: .any)["瓶"]
         XCTAssertTrue(jar.waitForExistence(timeout: 10))
         // Pending without a verified total, then verified (after a re-read),
@@ -219,13 +214,8 @@ final class CloudVerificationPresentationUITests: XCTestCase {
         // beside crystals is a fused jar, not an empty one.)
         XCTAssertFalse(timeline.contains { $0.contains("質量：0グラム") || $0.contains("瓶の整理：0粒。") },
                        "The jar never reads empty while Home reads its page: \(timeline)")
-        // The total on screen when iCloud is checked again.
-        let verifiedText = timeline[pendingAgain - 1]
-        guard let massRange = verifiedText.range(of: "質量："),
-              let end = verifiedText[massRange.upperBound...].range(of: "グラム") else {
-            return XCTFail("No verified mass in \(verifiedText)")
-        }
-        let mass = String(verifiedText[massRange.upperBound..<end.upperBound])
+        // Independent of the accessibility value being checked: 200 × 250 g.
+        let mass = "50.00キログラム"
         // Review of #56. Verification completing retires the page too. The
         // pending readout held across it lost 「iCloudを確認中」, and its 128
         // newest gems read as a verified lower bound (「32.00キログラム以上、
@@ -237,7 +227,7 @@ final class CloudVerificationPresentationUITests: XCTestCase {
         let afterVerified = timeline[pendingAgain...]
         XCTAssertFalse(afterVerified.contains { $0.contains("これまでの合計は確認が済むと表示します") },
                        "A verified total exists: never 「再集計中」 while Home re-reads: \(afterVerified)")
-        XCTAssertTrue(afterVerified.allSatisfy { $0.contains("iCloudを確認中。この端末で確認済みの集中時間の質量：\(mass)") },
+        XCTAssertTrue(afterVerified.allSatisfy { $0.contains("iCloudを確認中。この端末で確認済みの集中時間の質量：\(mass)。") },
                       "Pending again, the jar keeps the verified \(mass): \(afterVerified)")
     }
 
@@ -352,6 +342,29 @@ final class CloudVerificationPresentationUITests: XCTestCase {
     private func dismissBreak() {
         let dismiss = app.buttons["休憩の提案を閉じる"]
         if dismiss.exists, dismiss.isHittable { dismiss.tap() }
+    }
+
+    /// Time an actual absence. Home alone can leave an iPhone compatibility
+    /// window on the edge of an iPad screen with the app still foregrounded.
+    private func moveAway(for seconds: TimeInterval) {
+        func didEnterBackground() -> Bool {
+            app.wait(for: .runningBackground, timeout: 2) || app.state == .runningBackgroundSuspended
+        }
+
+        XCUIDevice.shared.press(.home)
+        var backgrounded = didEnterBackground()
+#if targetEnvironment(simulator)
+        if !backgrounded, app.state == .runningForeground {
+            // Put a different app in front without reading or changing settings.
+            XCUIApplication(bundleIdentifier: "com.apple.Preferences").activate()
+            backgrounded = didEnterBackground()
+        }
+#endif
+        XCTAssertTrue(backgrounded, "The app must leave the foreground before timing the absence")
+        Thread.sleep(forTimeInterval: seconds)
+        XCTAssertTrue(app.state == .runningBackground || app.state == .runningBackgroundSuspended)
+        app.activate()
+        XCTAssertTrue(app.wait(for: .runningForeground, timeout: 10))
     }
 
     private func saveScreenshot(_ name: String) {
