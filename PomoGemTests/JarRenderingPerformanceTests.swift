@@ -105,6 +105,48 @@ final class JarRenderingPerformanceTests: XCTestCase {
     }
 
     @MainActor
+    func testRestingLandingRefreshesLightingForASynchronouslyReplacedPile() throws {
+        let scene = makeScene()
+        var now = 100.0
+        scene.interactionClock = { now }
+        scene.restore(pebbles: [])
+        let drop = looseDescriptor(index: 41)
+        let replacement = looseDescriptor(index: 42)
+        var landings: [UUID] = []
+        scene.onLanding = { [weak scene] event in
+            landings.append(event.pebble.id)
+            guard let scene else { return }
+            scene.restore(pebbles: [replacement])
+            // The new gem needs the rest of this physics frame, including
+            // lighting in its new pose, even when the old pile has been replaced.
+            self.pebbles(in: scene).first?.zRotation = 0.5
+        }
+        scene.drop(drop)
+        scene.update(0)
+        let gem = try XCTUnwrap(pebbles(in: scene).first)
+        XCTAssertEqual(gem.descriptor.id, drop.id)
+        let body = try XCTUnwrap(gem.physicsBody)
+        let step = JarScene.restingLandingDelay / 4
+        for frame in 0...6 {
+            let time = Double(frame) * step
+            now = 100 + time
+            scene.update(time)
+            body.velocity = .zero
+            scene.didSimulatePhysics()
+            if !landings.isEmpty { break }
+            XCTAssertLessThanOrEqual(frame, 4)
+            XCTAssertFalse(gem.hasLanded)
+        }
+        XCTAssertEqual(landings, [drop.id])
+        let after = pebbles(in: scene)
+        XCTAssertEqual(after.map { $0.descriptor.id }, [replacement.id])
+        let rig = try XCTUnwrap(after.first?.childNode(withName: "gem.lightRig"))
+        XCTAssertEqual(rig.zRotation, -0.5, accuracy: 0.001)
+        scene.didSimulatePhysics()
+        XCTAssertEqual(landings, [drop.id])
+    }
+
+    @MainActor
     func testSynchronousFusionMayReplaceTheChamberBeforeAQueuedDrop() throws {
         let scene = makeScene()
         scene.interactionClock = { 100 }

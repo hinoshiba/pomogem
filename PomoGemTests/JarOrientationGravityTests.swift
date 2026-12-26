@@ -267,8 +267,7 @@ final class JarOrientationGravityTests: XCTestCase {
                 var frames = 0
                 driver.step(frames: 240) {
                     scene.setGravityReading(pose.reading)
-                    self.assertContained(scene, context)
-                    self.assertEntersThroughTheNeck(scene, id: drop.id, context)
+                    self.assertContained(scene, context, entryID: drop.id)
                     if landings.isEmpty { frames += 1 }
                 }
                 XCTAssertEqual(landings, [drop.id], context)
@@ -356,8 +355,7 @@ final class JarOrientationGravityTests: XCTestCase {
             driver.step(frames: 2)
             driver.step(frames: 240) {
                 scene.setGravityReading(turn.reading, smoothing: false)
-                self.assertContained(scene, "turned \(turn) mid-entry")
-                self.assertEntersThroughTheNeck(scene, id: drop.id, "turned \(turn) mid-entry")
+                self.assertContained(scene, "turned \(turn) mid-entry", entryID: drop.id)
             }
             XCTAssertEqual(landings, [drop.id], "turned \(turn) mid-entry")
             XCTAssertFalse(scene.hasCompletionDropInFlight)
@@ -2154,10 +2152,9 @@ final class JarOrientationGravityTests: XCTestCase {
                     var spawn: (position: CGPoint, radius: CGFloat, phase: String?)?
                     driver.step(frames: 300) {
                         scene.setGravityReading(pose.reading)
-                        self.assertContained(scene, context)
-                        self.assertEntersThroughTheNeck(scene, id: stone.id, context)
+                        self.assertContained(scene, context, entryID: stone.id)
                         if scene.entryPhaseNameForTesting(stone.id) == "throughMouth" { entered = true }
-                        if scene.childNode(withName: "//drop.anticipation") != nil { heraldShown = true }
+                        if !heraldShown, scene.childNode(withName: "//drop.anticipation") != nil { heraldShown = true }
                         if spawn == nil,
                            let node = scene.childNode(withName: "//pebble.\(stone.id.uuidString)") as? PebbleNode {
                             spawn = (node.position, node.radius, scene.entryPhaseNameForTesting(stone.id))
@@ -2679,10 +2676,11 @@ final class JarOrientationGravityTests: XCTestCase {
                     var frame = 0
                     var sawHeld = false
                     func checkFrame() {
-                        self.assertContainedExceptEntering(scene, context)
-                        self.assertEntersThroughTheNeckOrWaits(scene, id: drop.id, context)
+                        let bodies = self.pebbles(scene)
+                        self.assertContainedExceptEntering(scene, context, bodies: bodies)
+                        self.assertEntersThroughTheNeckOrWaits(scene, id: drop.id, context, bodies: bodies)
                         if scene.entryPhaseNameForTesting(drop.id) == "heldAtMouth" { sawHeld = true }
-                        for pebble in self.pebbles(scene) {
+                        for pebble in bodies {
                             guard let body = pebble.physicsBody else { continue }
                             fastest = max(fastest, hypot(body.velocity.dx, body.velocity.dy))
                         }
@@ -3117,15 +3115,19 @@ final class JarOrientationGravityTests: XCTestCase {
 
     /// Every body's center stays inside the jar's interior; a body above
     /// the collar must be a gem that has not landed, inside the neck.
-    private func assertContained(_ scene: JarScene, _ context: String, file: StaticString = #filePath, line: UInt = #line) {
+    private func assertContained(
+        _ scene: JarScene, _ context: String, entryID: UUID? = nil,
+        file: StaticString = #filePath, line: UInt = #line
+    ) {
         let interior = JarScene.interiorRect(sceneSize: scene.size)
         let outer = JarScene.outerJarRect(sceneSize: scene.size)
         let neckInset = JarScene.neckInset(jarWidth: outer.width)
-        for pebble in pebbles(scene) {
+        let bodies = pebbles(scene)
+        for pebble in bodies {
             let point = pebble.position
             guard point.x.isFinite, point.y.isFinite else {
                 XCTFail("\(context): a body left the simulation", file: file, line: line)
-                return
+                break
             }
             if point.y > interior.maxY {
                 // A gem waiting at the mouth over a sideways pile (review
@@ -3149,6 +3151,16 @@ final class JarOrientationGravityTests: XCTestCase {
                 )
             }
         }
+        if let entryID {
+            assertEntersThroughTheNeck(scene, id: entryID, context, bodies: bodies, file: file, line: line)
+        }
+    }
+
+    /// Reuse this frame's full traversal. Keep the original lookup for a
+    /// named node outside the live list, such as a source removed for baking.
+    private func enteringNode(_ scene: JarScene, id: UUID, bodies: [PebbleNode]) -> PebbleNode? {
+        let name = "pebble.\(id.uuidString)"
+        return bodies.first { $0.name == name } ?? scene.childNode(withName: "//" + name) as? PebbleNode
     }
 
     /// Settled bodies lie within the walls, floor and cap with their radius.
@@ -3173,10 +3185,13 @@ final class JarOrientationGravityTests: XCTestCase {
     /// Every body not in its entry ritual lies inside the walls, floor and
     /// cap with its radius (the entering one is checked by
     /// `assertEntersThroughTheNeckOrWaits`).
-    private func assertContainedExceptEntering(_ scene: JarScene, _ context: String, file: StaticString = #filePath, line: UInt = #line) {
+    private func assertContainedExceptEntering(
+        _ scene: JarScene, _ context: String, bodies: [PebbleNode],
+        file: StaticString = #filePath, line: UInt = #line
+    ) {
         let interior = JarScene.interiorRect(sceneSize: scene.size)
         let tolerance: CGFloat = 3
-        for pebble in pebbles(scene) where scene.entryPhaseNameForTesting(pebble.descriptor.id) == nil {
+        for pebble in bodies where scene.entryPhaseNameForTesting(pebble.descriptor.id) == nil {
             let point = pebble.position
             let radius = pebble.radius
             XCTAssertTrue(
@@ -3193,9 +3208,12 @@ final class JarOrientationGravityTests: XCTestCase {
 
     /// A gem entering or waiting at the mouth stays in the neck, never
     /// above the stage.
-    private func assertEntersThroughTheNeckOrWaits(_ scene: JarScene, id: UUID, _ context: String, file: StaticString = #filePath, line: UInt = #line) {
-        guard let pebble = scene.childNode(withName: "//pebble.\(id.uuidString)") as? PebbleNode,
-              scene.entryPhaseNameForTesting(id) != nil
+    private func assertEntersThroughTheNeckOrWaits(
+        _ scene: JarScene, id: UUID, _ context: String, bodies: [PebbleNode],
+        file: StaticString = #filePath, line: UInt = #line
+    ) {
+        guard scene.entryPhaseNameForTesting(id) != nil,
+              let pebble = enteringNode(scene, id: id, bodies: bodies)
         else { return }
         let interior = JarScene.interiorRect(sceneSize: scene.size)
         guard pebble.position.y + pebble.radius > interior.maxY else { return }
@@ -3221,8 +3239,11 @@ final class JarOrientationGravityTests: XCTestCase {
     }
 
     /// While `id` is still above the collar it is held in the neck.
-    private func assertEntersThroughTheNeck(_ scene: JarScene, id: UUID, _ context: String, file: StaticString = #filePath, line: UInt = #line) {
-        guard let pebble = scene.childNode(withName: "//pebble.\(id.uuidString)") as? PebbleNode else { return }
+    private func assertEntersThroughTheNeck(
+        _ scene: JarScene, id: UUID, _ context: String, bodies: [PebbleNode],
+        file: StaticString = #filePath, line: UInt = #line
+    ) {
+        guard let pebble = enteringNode(scene, id: id, bodies: bodies) else { return }
         let interior = JarScene.interiorRect(sceneSize: scene.size)
         guard pebble.position.y + pebble.radius > interior.maxY else { return }
         let outer = JarScene.outerJarRect(sceneSize: scene.size)
