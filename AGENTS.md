@@ -11,3 +11,17 @@
 - Keep [Xcode Cloud verification](ci_scripts/README.md) separate from
   [releases](Docs/RELEASING.md). Run `./ci_scripts/test.sh` after changing
   verification hooks. Public PR jobs need no Apple secrets.
+
+## Reserved App Store tags
+
+Reserve `appstore-ios-vX.Y.Z-buildN` for the release owner.
+
+- Keep public CI and Xcode Cloud verification separate from distribution.
+  A pull request, branch change, or ordinary version tag does not authorize
+  an App Store upload or submission.
+- Only a protected, signed, annotated tag matching a privately approved
+  `main` commit, platform, version, and build may start the private release
+  process. That approval includes App Review submission and automatic
+  publication after Apple approves the version.
+- Keep manual release checks in effect. Stop on missing approval, failed
+  checks, or a conflicting upload. Never move or reuse a release tag.
