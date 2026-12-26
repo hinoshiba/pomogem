@@ -15,6 +15,9 @@ enum CloudVerificationUITestFixture {
     /// Home materialises (review of PR #40).
     static let historyEnvironmentKey = "POMOGEM_UI_TEST_CLOUD_VERIFICATION_HISTORY"
     static let maximumSeededSessions = 1_000
+    /// Include summaries for older sessions so a long history can become
+    /// exact after verification. Off for tests of an incomplete projection.
+    static let summariesEnvironmentKey = "POMOGEM_UI_TEST_CLOUD_VERIFICATION_SUMMARIES"
     /// Seconds Home waits before each read of its session page, as the
     /// phone's busy main thread did right after a return to the app
     /// (device-verify-2 P2). The in-memory read is otherwise too fast for a
@@ -74,9 +77,10 @@ enum CloudVerificationUITestFixture {
         guard let count = seededSessionCount(),
               (try? context.fetchCount(FetchDescriptor<StudySession>())) == 0 else { return }
         let subject = try? context.fetch(FetchDescriptor<Subject>(sortBy: [SortDescriptor(\.sortOrder)])).first
+        var sessions: [StudySession] = []
         for index in 0..<count {
             let endAt = now.addingTimeInterval(-3_600 * Double(index + 1))
-            context.insert(StudySession(
+            let session = StudySession(
                 subject: subject,
                 startAt: endAt.addingTimeInterval(-1_500),
                 endAt: endAt,
@@ -84,7 +88,25 @@ enum CloudVerificationUITestFixture {
                 source: .timer,
                 grams: 250,
                 deviceDayKey: "cloud-verification-fixture-\(index / 24)"
-            ))
+            )
+            context.insert(session)
+            sessions.append(session)
+        }
+        // A verified page can show the full history only when its older
+        // sessions have summaries. Pending reads deliberately ignore them.
+        if ProcessInfo.processInfo.environment[summariesEnvironmentKey] == "1" {
+            let group = Constants.Jar.aggregateFanIn
+            for end in stride(from: count, to: HomeProjectionPolicy.looseSessionLimit, by: -group) {
+                let members = sessions[(end - group)..<end]
+                guard let request = JarAggregateRequest(
+                    createdAt: sessions[end - group].endAt,
+                    pebbles: members.map(PebbleDescriptor.init(session:)),
+                    innerWidth: 320
+                ) else {
+                    preconditionFailure("The verification fixture needs a complete summary group")
+                }
+                context.insert(request.makeAggregatePebble())
+            }
         }
         try? context.save()
     }
