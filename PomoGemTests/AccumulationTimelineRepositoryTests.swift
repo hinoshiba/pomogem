@@ -436,6 +436,47 @@ final class AccumulationTimelineRepositoryTests: XCTestCase {
         XCTAssertEqual(month.summary.exactLocalGrams, day.totalGrams)
     }
 
+    func testFiniteIntervalLookupBudgetAccountsForCopiesWithoutRaisingTheRowLimit() {
+        let size = BoundedHistoryPolicy.finiteIntervalBatchSize
+        XCTAssertEqual(size(8_784, 8_784), 768)
+        XCTAssertEqual(size(12_001, 1_000), 8_192 / 13)
+        XCTAssertEqual(size(24_608, 769), 256)
+        XCTAssertEqual(size(0, 0), 256)
+    }
+
+    func testLargeIntervalKeepsOrderAndResolvesOutsideCopiesOnBothSidesOfBatchBoundary() throws {
+        let container = try makeContainer()
+        let context = container.mainContext
+        let epoch = UUID()
+        let start = date(year: 2024, month: 6, day: 1)
+        let interval = try XCTUnwrap(calendar.dateInterval(of: .month, for: start))
+        let ids = (0 ..< 1_537).map { _ in UUID() }.sorted()
+        for (offset, id) in ids.enumerated() {
+            let end = start.addingTimeInterval(Double(offset))
+            insertSession(id: id, in: context, endAt: end, epochID: epoch)
+        }
+        // The same ID can have a later, demoted copy outside this month.
+        // Only a winner in the requested epoch may displace the in-month row.
+        let excluded: Set<UUID> = [ids[767], ids[768], ids[1_536]]
+        for id in excluded.union([ids[0]]) {
+            context.insert(StudySession(
+                id: id,
+                startAt: interval.end.addingTimeInterval(-1_500),
+                endAt: interval.end,
+                seconds: 1_500,
+                source: .timerDemoted,
+                grams: 250,
+                deviceDayKey: "timeline-fixture",
+                dataEpochID: excluded.contains(id) ? epoch : nil
+            ))
+        }
+        try context.save()
+        let sessions = try BoundedHistoryPolicy.resolvedSessionsInFiniteInterval(
+            context: ModelContext(container), epochID: epoch, interval: interval, maximumPhysicalRows: ids.count
+        )
+        XCTAssertEqual(sessions.map(\.id), ids.filter { !excluded.contains($0) })
+    }
+
     func testFiniteIntervalRejectsOversizedReplicaGroupEvenInALargeBatch() throws {
         let container = try makeContainer()
         let context = container.mainContext
