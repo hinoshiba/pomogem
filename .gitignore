@@ -78,3 +78,29 @@ node_modules/
 playwright-report/
 test-results/
 coverage/
+
+# Xcode reports and Instruments captures
+*.xcactivitylog
+*.xcdistributionlogs
+*.xclogarchive
+*.xccrashpoint
+*.trace
+*.xcresult.zip
+*.xcarchive.zip
+*.xcdistributionlogs.zip
+*.trace.zip
+
+# Local Xcode overrides and credentials
+.xcode.env.local
+Local.xcconfig
+Secrets.xcconfig
+.netrc
+*.developerprofile
+
+# Key files on case-sensitive filesystems
+*.[pP]8
+*.[pP]12
+*.[pP][fF][xX]
+*.[pP][eE][mM]
+*.[kK][eE][yY]
+*.[pP][kK][cC][sS]12
