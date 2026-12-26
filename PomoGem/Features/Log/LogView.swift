@@ -375,12 +375,29 @@ enum BoundedHistoryPolicy {
                 candidateIDs.insert(session.id)
             }
         }
-        let resolved = try resolvedSessions(
+        let batch = try resolvedSessionBatch(
             candidateIDs: candidateIDs,
             epochID: epochID,
-            context: context
+            context: context,
+            maximumIDsPerBatch: finiteIntervalBatchSize(scannedRows: scanned, logicalIDs: candidateIDs.count)
         )
-        return presentedSessions(resolved, start: interval.start, end: interval.end, order: .forward)
+        guard batch.oversizedLogicalGroupIDs.isEmpty else {
+            throw SessionResolutionError.logicalReplicaLimitExceeded
+        }
+        return presentedSessions(
+            batch.sessionsByID.values, start: interval.start, end: interval.end, order: .forward
+        )
+    }
+
+    /// A year can span thousands of logical IDs. Each exact lookup can scan
+    /// the store, so group more IDs when copies are sparse. Estimate density
+    /// from the bounded scan, rounding up and leaving room for other predicate
+    /// parameters. This is only a query-size hint: copies outside the interval
+    /// still count toward both limits and can trigger a split or rejection.
+    static func finiteIntervalBatchSize(scannedRows: Int, logicalIDs: Int) -> Int {
+        guard logicalIDs > 0, scannedRows > 0 else { return 256 }
+        let copiesPerID = 1 + (scannedRows - 1) / logicalIDs
+        return min(768, max(256, maximumRowsPerBatch / copiesPerID))
     }
 
     static func maximumSessionCandidateRows(forLogicalLimit rawLimit: Int) -> Int {
@@ -553,22 +570,6 @@ enum BoundedHistoryPolicy {
         return descriptor
     }
 
-    private static func resolvedSessions(
-        candidateIDs: Set<UUID>,
-        epochID: UUID?,
-        context: ModelContext
-    ) throws -> [StudySession] {
-        let batch = try resolvedSessionBatch(
-            candidateIDs: candidateIDs,
-            epochID: epochID,
-            context: context
-        )
-        guard batch.oversizedLogicalGroupIDs.isEmpty else {
-            throw SessionResolutionError.logicalReplicaLimitExceeded
-        }
-        return Array(batch.sessionsByID.values)
-    }
-
     private struct SessionBatchResolution {
         var sessionsByID: [UUID: StudySession] = [:]
         var oversizedLogicalGroupIDs = Set<UUID>()
@@ -594,13 +595,11 @@ enum BoundedHistoryPolicy {
     private static func resolvedSessionBatch(
         candidateIDs: Set<UUID>,
         epochID: UUID?,
-        context: ModelContext
+        context: ModelContext,
+        maximumIDsPerBatch: Int = 256
     ) throws -> SessionBatchResolution {
         let orderedIDs = candidateIDs.sorted()
         var result = SessionBatchResolution()
-        // Ordinary stores have one or two rows per ID. Probe up to one
-        // page of IDs at a time without raising the physical row ceiling.
-        let maximumIDsPerBatch = 256
         for offset in stride(
             from: 0,
             to: orderedIDs.count,
